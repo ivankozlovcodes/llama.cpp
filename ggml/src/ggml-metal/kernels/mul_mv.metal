@@ -3054,6 +3054,18 @@ static inline float4 e2m1_hi4(uint32_t w) {
     return float4(e2m1_dq1(w >> 4), e2m1_dq1(w >> 12), e2m1_dq1(w >> 20), e2m1_dq1(w >> 28));
 }
 
+// e2m1_lo4 with two nibbles per 32-bit op: the low nibbles of bytes 0 and 2 (and of bytes 1 and 3) become one half2 each,
+// magnitude to the exponent/mantissa and bit 3 to the sign bit. same values (and -0) as e2m1_lo4; e2m1_lo4p(w >> 4)
+// equals e2m1_hi4(w)
+static inline float4 e2m1_lo4p(uint32_t w) {
+    const uint32_t a = ((w & 0x00070007u) << 9) | ((w & 0x00080008u) << 12);
+    const uint32_t v = w >> 8;
+    const uint32_t b = ((v & 0x00070007u) << 9) | ((v & 0x00080008u) << 12);
+    const half2 ha = as_type<half2>(a);
+    const half2 hb = as_type<half2>(b);
+    return float4(ha.x, hb.x, ha.y, hb.y);
+}
+
 template<int NR0, typename args_t>
 void kernel_mul_mv_mxfp4_f32_impl(
         args_t args,
@@ -3155,7 +3167,10 @@ kernel void kernel_mul_mv_mxfp4_f32(
 }
 
 // NVFP4: a 64-weight block holds four 16-weight sub-blocks, each scaled by its own UE4M3 value.
-// a thread handles the two sub-blocks of one half of the block, so 16 blocks per loop iteration
+// a lane handles one sub-block (8 quant bytes = 2 words), so a simdgroup covers 32 sub-blocks (8 blocks) of a row per
+// pass. one sub-block per lane keeps short rows busy: K = 1152 is 72 sub-blocks (3 passes, 75% of the lanes on the last)
+// where two sub-blocks per lane left 18 blocks on 16 lanes. the E2M1 decode is packed (e2m1_lo4p): it is ALU work, not
+// memory, that limits this kernel on Apple GPUs (INK-8a: reading the same bytes without decoding runs at ~380 GB/s)
 template<int NR0, typename args_t>
 void kernel_mul_mv_nvfp4_f32_impl(
         args_t args,
@@ -3186,58 +3201,37 @@ void kernel_mul_mv_nvfp4_f32_impl(
     const int nb   = args.ne00/QK_NVFP4;
     const int ns01 = args.nb01/args.nb00; // this can be larger than nb for permuted src0 tensors
 
-    const short ix = tiisg/2;  // 0...15
-    const short it = tiisg%2;  // 0 or 1
-
-    float4 yl[8];
     float sumf[NR0]={0.f};
 
-    device const float * yb = y + ix*QK_NVFP4 + it*32;
+    const int nsub = nb*4; // 16-weight sub-blocks per row
 
-    // note: just the check `ib < nb` is enough, but adding the redundant `&& ib < ns01` check makes the kernel a bit faster
-    //       no idea why that is - needs some deeper investigation [TAG_MUL_MV_WEIRD]
-    for (int ib = ix; ib < nb && ib < ns01; ib += 16) {
-        device const float4 * y4 = (device const float4 *) yb;
+    // note: the redundant `ib < ns01` bound mirrors [TAG_MUL_MV_WEIRD] of the block loop this replaces
+    for (int j = tiisg; j < nsub && (j >> 2) < ns01; j += 32) {
+        const int ib = j >> 2;
+        const int s  = j & 3;  // sub-block: half s/2 of the block, quarter s%2 of the half
 
-        yl[0] = y4[0];
-        yl[1] = y4[2];
-        yl[2] = y4[1];
-        yl[3] = y4[3];
-        yl[4] = y4[4];
-        yl[5] = y4[6];
-        yl[6] = y4[5];
-        yl[7] = y4[7];
+        // the 16 weights of sub-block s pair with y[64*ib + 32*(s/2) + 16*(s%2) + 0..15] as 0..3 | 8..11 (word 0, lo | hi)
+        // and 4..7 | 12..15 (word 1, lo | hi), the same order as the two-sub-block loop of the reference kernel
+        device const float4 * y4 = (device const float4 *) (y + ib*QK_NVFP4 + (s >> 1)*32 + (s & 1)*16);
+
+        const float4 a0 = y4[0];
+        const float4 a1 = y4[2];
+        const float4 a2 = y4[1];
+        const float4 a3 = y4[3];
 
         FOR_UNROLL (short row = 0; row < NR0; row++) {
             device const block_nvfp4 & xb = x[row*ns01 + ib];
 
-            // a block is 36 bytes, so its 16 quant bytes are 4-byte aligned and read as four words
-            device const uint32_t * pw = (device const uint32_t *)(xb.qs + 16*it);
+            device const uint32_t * pw = (device const uint32_t *)(xb.qs + 16*(s >> 1) + 8*(s & 1));
 
             const uint32_t w0 = pw[0];
             const uint32_t w1 = pw[1];
-            const uint32_t w2 = pw[2];
-            const uint32_t w3 = pw[3];
 
-            float4 acc1 = yl[0]*e2m1_lo4(w0);
-            float4 acc2 = yl[1]*e2m1_hi4(w0);
-            float4 acc3 = yl[2]*e2m1_lo4(w1);
-            float4 acc4 = yl[3]*e2m1_hi4(w1);
-
-            float4 acc5 = yl[4]*e2m1_lo4(w2);
-            float4 acc6 = yl[5]*e2m1_hi4(w2);
-            float4 acc7 = yl[6]*e2m1_lo4(w3);
-            float4 acc8 = yl[7]*e2m1_hi4(w3);
-
-            acc1 = (acc1 + acc3) + (acc2 + acc4);
-            acc5 = (acc5 + acc7) + (acc6 + acc8);
+            float4 acc = (a0*e2m1_lo4p(w0) + a2*e2m1_lo4p(w1)) + (a1*e2m1_lo4p(w0 >> 4) + a3*e2m1_lo4p(w1 >> 4));
 
             // 16384 undoes the 2^-14 of the decode
-            sumf[row] += ue4m3_to_fp32(xb.d[2*it + 0])*16384.0f*((acc1[0] + acc1[1]) + (acc1[2] + acc1[3])) +
-                         ue4m3_to_fp32(xb.d[2*it + 1])*16384.0f*((acc5[0] + acc5[1]) + (acc5[2] + acc5[3]));
+            sumf[row] += ue4m3_to_fp32(xb.d[s])*16384.0f*((acc[0] + acc[1]) + (acc[2] + acc[3]));
         }
-
-        yb += 16 * QK_NVFP4;
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
