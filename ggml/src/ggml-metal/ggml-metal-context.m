@@ -481,9 +481,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         return GGML_STATUS_SUCCESS;
     }
 
-    // number of nodes encoded by the main thread (empirically determined)
+    // number of nodes encoded by the main thread before its command buffer is committed
+    // 25% of the graph: with 10% (the old value) the GPU finished the first command buffer before the extra
+    // thread had encoded the rest and idled ~2.8 ms per token on Inkling-2-Mini decode (M1 Max); with 25% the
+    // in-span idle is ~0.05 ms and the later start costs ~0.6 ms (INK-7)
     // GGML_METAL_N_MAIN=<n> overrides it: n >= 1 is a node count, 0 < n < 1 a fraction of the graph
-    int n_main = MAX(64, 0.1*gf->n_nodes);
+    int n_main = MAX(64, 0.25*gf->n_nodes);
     {
         const char * env = getenv("GGML_METAL_N_MAIN");
         if (env) {
