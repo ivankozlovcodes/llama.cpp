@@ -5609,7 +5609,10 @@ int ggml_metal_op_conv_state_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
         /*.s1       =*/ ggml_get_op_params_f32(scl, 1),
         /*.has_res  =*/ res ? 1 : 0,
     };
-    auto pipeline = ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_inkling2_conv_state_f32");
+    // 2..SEQ_MAX tokens (speculative verify): one thread per channel and sequence, tokens in order, so dst may alias
+    // the inputs exactly (the allocator does that in place); see ggml_metal_fusion_check_conv_state
+    const bool seq = n_t > 1 && n_t <= GGML_METAL_CONV_STATE_SEQ_MAX;
+    auto pipeline = ggml_metal_library_get_pipeline_by_name(ctx->lib, seq ? "kernel_inkling2_conv_state_seq_f32" : "kernel_inkling2_conv_state_f32");
     ggml_metal_encoder_t enc = ctx->enc;
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -5621,7 +5624,8 @@ int ggml_metal_op_conv_state_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cpy),  6);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),  7);
     const int nth = 256;
-    ggml_metal_encoder_dispatch_threadgroups(enc, (args.n + nth - 1)/nth, 1, 1, nth, 1, 1);
+    const int n_thr = seq ? n_c*(int) x->ne[2] : args.n;
+    ggml_metal_encoder_dispatch_threadgroups(enc, (n_thr + nth - 1)/nth, 1, 1, nth, 1, 1);
     return n_ops;
 }
 
