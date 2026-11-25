@@ -1448,8 +1448,13 @@ static bool ggml_metal_fusion_check_relbias_pre(
         !ggml_is_contiguous(add)) {
         return false;
     }
-    int outputs[1] = { node_idxs[idx + 4] };
-    if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], outputs[0], outputs, 1)) {
+    // the CPY writes into a tensor made outside the chain (a view of it), so it is listed as an output to pass the
+    // view check; the fused kernel does not write it, so the ADD must be its only consumer
+    if (ggml_node_get_use_count(gf, node_idxs[idx + 3]) != 1) {
+        return false;
+    }
+    int outputs[2] = { node_idxs[idx + 3], node_idxs[idx + 4] };
+    if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], outputs[1], outputs, 2)) {
         return false;
     }
     if (mode == GGML_METAL_FUSION_FULL) {
