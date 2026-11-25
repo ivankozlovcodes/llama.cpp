@@ -1001,12 +1001,22 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+static FILE * llama_prof_file();
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
     }
 
+    FILE * pf = llama_prof_file();
+    const int64_t pt0 = pf ? ggml_time_us() : 0;
+
     ggml_backend_sched_synchronize(sched.get());
+
+    if (pf) {
+        const int64_t pt1 = ggml_time_us();
+        fprintf(pf, "{\"m\":\"sync\",\"queued\":%d,\"sync_us\":%lld,\"t_us\":%lld}\n", (int) n_queued_tokens, (long long) (pt1 - pt0), (long long) pt1);
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1870,7 +1880,26 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// profiling (LLAMA_PROF=<file>): one JSON line per ubatch and per synchronize
+static FILE * llama_prof_file() {
+    static FILE * f = [] {
+        const char * p = getenv("LLAMA_PROF");
+        FILE * r = p && *p ? fopen(p, "a") : nullptr;
+        if (r) {
+            setvbuf(r, nullptr, _IOLBF, 0);
+        }
+        return r;
+    }();
+    return f;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    FILE * pf = llama_prof_file();
+    const int64_t pt0 = pf ? ggml_time_us() : 0;
+    int64_t pt_build = 0, pt_alloc = 0;
+    bool p_reuse = true;
+    int64_t pt_si = 0;
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1902,11 +1931,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+        p_reuse = false;
+        const int64_t pt_b0 = pf ? ggml_time_us() : 0;
 
         gf = model.build_graph(gparams);
 
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        if (pf) {
+            pt_build = ggml_time_us() - pt_b0;
+        }
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -1920,6 +1952,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (pf) {
+            pt_alloc = ggml_time_us() - pt_b0 - pt_build;
+        }
+
         gf_res_prev_active = res;
     }
 
@@ -1927,13 +1963,25 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     {
         //const auto t_start_us = ggml_time_us();
 
+        pt_si = pf ? ggml_time_us() : 0;
+
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t pt_in = pf ? ggml_time_us() : 0;
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+
+    if (pf) {
+        const int64_t pt_end = ggml_time_us();
+        fprintf(pf, "{\"m\":\"ub\",\"ntok\":%u,\"reuse\":%d,\"pre_us\":%lld,\"build_us\":%lld,\"alloc_us\":%lld,\"inputs_us\":%lld,\"compute_us\":%lld,\"t_us\":%lld}\n",
+                ubatch.n_tokens, p_reuse ? 1 : 0, (long long) (pt_si - pt0 - pt_build - pt_alloc), (long long) pt_build, (long long) pt_alloc,
+                (long long) (pt_in - pt_si), (long long) (pt_end - pt_in), (long long) pt_end);
+    }
+
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;

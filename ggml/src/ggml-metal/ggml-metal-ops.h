@@ -27,6 +27,11 @@ int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
+// profiling (GGML_METAL_PROF_OPS): end the current encoder, start a new one on another command buffer
+void ggml_metal_op_end_encoder  (ggml_metal_op_t ctx);
+void ggml_metal_op_begin_encoder(ggml_metal_op_t ctx, ggml_metal_cmd_buf_t cmd_buf);
+struct ggml_tensor * ggml_metal_op_node(ggml_metal_op_t ctx, int idx);
+
 //
 // available ops:
 //
