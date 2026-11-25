@@ -625,6 +625,63 @@ kernel void kernel_inkling2_conv_state_f32(
     dst[gid] = args.has_res ? res[gid] + y : y;
 }
 
+// The same for 2..GGML_METAL_CONV_STATE_SEQ_MAX tokens, one thread per (c, s) walking the tokens in order. Every input
+// element (c, t) is read before dst (c, t) is written, so dst may alias cur, r and res exactly (in place allocation)
+kernel void kernel_inkling2_conv_state_seq_f32(
+        constant ggml_metal_kargs_conv_state & args,
+        device const char  * past,
+        device const char  * cur,
+        device const char  * w,
+        device const float * r,
+        device const float * res,
+        device       char  * cell,
+        device       float * dst,
+        uint gid [[thread_position_in_grid]]) {
+    const int n_s = args.n/(args.n_c*args.n_t);
+    if ((int) gid >= args.n_c*n_s) {
+        return;
+    }
+    const int c = gid % args.n_c;
+    const int s = gid / args.n_c;
+    const int d = args.d;
+
+    device const float * pr = (device const float *) (past + c*args.past_nb1 + s*args.past_nb2);
+    device const char  * cr = cur + c*args.cur_nb1 + s*args.cur_nb2;
+    device const float * wr = (device const float *) (w + c*args.w_nb1);
+
+    // the state store first: it reads the last d - 1 inputs before any of them can be overwritten
+    device float * cl = (device float *) (cell + s*args.cell_nb1) + c*(d - 1);
+    for (int k = 0; k < d - 1; ++k) {
+        const int j = args.n_t + k;
+        cl[k] = j < d - 1 ? pr[j] : *((device const float *) (cr + (j - (d - 1))*args.cur_nb0));
+    }
+    float x[8];
+    for (int k = 0; k < d - 1; ++k) {
+        x[k] = pr[k];
+    }
+    for (int t = 0; t < args.n_t; ++t) {
+        x[d - 1] = *((device const float *) (cr + t*args.cur_nb0));
+        // the order of kernel_ssm_conv_f32_f32(_4)
+        float sumf = 0.0f;
+        if (d % 4 == 0) {
+            for (int k = 0; k < d; k += 4) {
+                sumf += dot(float4(x[k], x[k+1], x[k+2], x[k+3]), float4(wr[k], wr[k+1], wr[k+2], wr[k+3]));
+            }
+        } else {
+            for (int k = 0; k < d; ++k) {
+                sumf += x[k]*wr[k];
+            }
+        }
+        const int i = c + args.n_c*(t + args.n_t*s);
+        const float y = args.s0 * (r[i] + sumf) + args.s1;
+        const float o = args.has_res ? res[i] + y : y;
+        for (int k = 0; k < d - 1; ++k) {
+            x[k] = x[k + 1];
+        }
+        dst[i] = o;
+    }
+}
+
 // Inkling 2 dynamic short convolution (d = 4, one sequence) with its state store
 kernel void kernel_inkling2_conv_dyn_f32(
         constant ggml_metal_kargs_conv_dyn & args,

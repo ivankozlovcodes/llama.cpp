@@ -986,10 +986,20 @@ static bool ggml_metal_fusion_check_conv_state(
             ggml_metal_fusion_overlap(cpy, w) || ggml_metal_fusion_overlap(cpy, dst) || (res && ggml_metal_fusion_overlap(cpy, res))) {
             return false;
         }
-        // dst may only alias the element-wise inputs exactly, and only with one token (otherwise threads read other tokens)
+        // dst may only alias the element-wise inputs exactly. With one token any exact alias is safe. With 2..32 tokens
+        // the encoder runs one thread per channel over the tokens in order (kernel_inkling2_conv_state_seq_f32), which
+        // reads element (c, t) before writing it, so an alias is safe if it maps (c, t, s) to the same address
+        const bool seq = n_t > 1 && n_t <= GGML_METAL_CONV_STATE_SEQ_MAX;
+        const size_t fs = sizeof(float);
         const ggml_tensor * ew[] = { r, cur, res };
         for (const ggml_tensor * t : ew) {
-            if (t && ggml_metal_fusion_overlap(dst, t) && (n_t > 1 || t->data != dst->data)) {
+            if (!t || !ggml_metal_fusion_overlap(dst, t)) {
+                continue;
+            }
+            if (t->data != dst->data || (n_t > 1 && !seq)) {
+                return false;
+            }
+            if (n_t > 1 && t == cur && (cur->nb[1] != fs || cur->nb[0] != fs*n_c || (n_s > 1 && cur->nb[2] != fs*n_c*n_t))) {
                 return false;
             }
         }

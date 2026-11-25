@@ -8,6 +8,9 @@
 
 #pragma once
 
+// at most this many tokens use the per-channel sequential conv-state kernel (in place safe)
+#define GGML_METAL_CONV_STATE_SEQ_MAX 32
+
 #include "ggml-impl.h"
 
 #include <stdbool.h>
