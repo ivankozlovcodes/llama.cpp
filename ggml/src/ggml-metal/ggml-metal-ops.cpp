@@ -5755,11 +5755,13 @@ int ggml_metal_op_situ_fused(ggml_metal_op_t ctx, int idx) {
 }
 
 int ggml_metal_op_relbias_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
+    // 6 / 7 ops: add then cast (realugbun); 5 ops: cast then add in F16 (Unsloth, ops_relbias_pre), dst = the ADD
     const bool cast = n_ops == 7;
+    const bool pre  = n_ops == 5;
     const ggml_tensor * sub = ctx->node(idx + 0);
     const ggml_tensor * gr  = ctx->node(idx + 2);
-    const ggml_tensor * add = ctx->node(idx + (cast ? 5 : 4));
-    ggml_tensor       * cpy = ctx->node(idx + (cast ? 6 : 5));
+    const ggml_tensor * add = ctx->node(idx + (pre ? 4 : cast ? 5 : 4));
+    ggml_tensor       * cpy = ctx->node(idx + (pre ? 4 : cast ? 6 : 5));
     const ggml_tensor * tbl = sub->src[0];
     const ggml_tensor * snk = sub->src[1];
     const ggml_tensor * rel = gr->src[1];
@@ -5771,7 +5773,7 @@ int ggml_metal_op_relbias_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
         (int32_t) add->ne[0], (int32_t) add->ne[1], (int32_t) add->ne[2], (int32_t) add->ne[3],
         tbl->nb[1], tbl->nb[2], snk->nb[1], snk->nb[2], rel->nb[1],
         msk->nb[1], msk->nb[2], msk->nb[3], (int32_t) msk->ne[2], msk->type == GGML_TYPE_F16 ? 1 : 0,
-        cpy->nb[1], cpy->nb[2], cpy->nb[3], cpy->type == GGML_TYPE_F16 ? 1 : 0,
+        cpy->nb[1], cpy->nb[2], cpy->nb[3], cpy->type == GGML_TYPE_F16 ? 1 : 0, pre ? 1 : 0,
     };
     auto pipeline = ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_inkling2_relbias");
     ggml_metal_encoder_t enc = ctx->enc;

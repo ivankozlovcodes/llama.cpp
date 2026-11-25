@@ -826,6 +826,7 @@ typedef struct {
     uint64_t d_nb2;
     uint64_t d_nb3;
     int32_t  d_f16;
+    int32_t  pre_f16; // round (b - sink) to f16 before adding the mask (the bias is cast first, then added in f16)
 } ggml_metal_kargs_relbias;
 
 typedef struct {

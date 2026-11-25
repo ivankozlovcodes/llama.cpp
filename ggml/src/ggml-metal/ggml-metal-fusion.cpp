@@ -1399,6 +1399,69 @@ static const std::vector<ggml_op> ops_relbias_cast = {
     GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_CPY, GGML_OP_ADD, GGML_OP_CPY
 };
 
+// Unsloth's dense decode path (unslothai/llama.cpp mix): the bias is cast to F16 by a CPY into the mask layout and the
+// mask is added in F16: SUB CONT GET_ROWS CPY ADD, dst = cast(table - sink) + mask
+static const std::vector<ggml_op> ops_relbias_pre = {
+    GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CPY, GGML_OP_ADD
+};
+
+static bool ggml_metal_fusion_check_relbias_pre(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_ink_fuse_off("relbias")) {
+        return false;
+    }
+    GGML_UNUSED(fusion);
+    const ggml_tensor * sub = nodes[0], * c0 = nodes[1], * gr = nodes[2], * cpy = nodes[3], * add = nodes[4];
+    const ggml_tensor * tbl = sub->src[0];
+    const ggml_tensor * snk = sub->src[1];
+    const ggml_tensor * p0  = c0->src[0];
+    if (!p0 || p0->op != GGML_OP_PERMUTE || p0->src[0] != sub || gr->src[0] != c0) {
+        return false;
+    }
+    // cpy(permute(reshape(gr), 2, 0, 1, 3) -> F16 tensor), then add(cpy, mask)
+    const ggml_tensor * p1 = cpy->src[0];
+    if (!p1 || p1->op != GGML_OP_PERMUTE || !p1->src[0] || p1->src[0]->op != GGML_OP_RESHAPE || p1->src[0]->src[0] != gr) {
+        return false;
+    }
+    const int32_t * a0 = (const int32_t *) p0->op_params;
+    const int32_t * a1 = (const int32_t *) p1->op_params;
+    if (a0[0] != 1 || a0[1] != 0 || a0[2] != 2 || a0[3] != 3 || a1[0] != 2 || a1[1] != 0 || a1[2] != 1 || a1[3] != 3) {
+        return false;
+    }
+    if (ggml_metal_fusion_unview(add->src[0]) != cpy && add->src[0] != cpy) {
+        return false;
+    }
+    const ggml_tensor * rel  = gr->src[1];
+    const ggml_tensor * mask = add->src[1];
+    const int64_t H = tbl->ne[1], T = tbl->ne[2];
+    if (tbl->type != GGML_TYPE_F32 || snk->type != GGML_TYPE_F32 || rel->type != GGML_TYPE_I32 ||
+        cpy->type != GGML_TYPE_F16 || add->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 ||
+        tbl->ne[3] != 1 || tbl->nb[0] != sizeof(float) || snk->ne[0] != 1 || snk->ne[1] != H || snk->ne[2] != T ||
+        rel->ne[1] != T || rel->ne[2] != 1 || rel->nb[0] != sizeof(int32_t) ||
+        add->ne[2] != H || add->ne[0] != rel->ne[0] || add->ne[1]*add->ne[3] != T || !ggml_are_same_shape(cpy, add) ||
+        mask->ne[0] != add->ne[0] || mask->ne[1] != add->ne[1] || mask->ne[3] != add->ne[3] || (mask->ne[2] != 1 && mask->ne[2] != H) ||
+        !ggml_is_contiguous(add)) {
+        return false;
+    }
+    int outputs[1] = { node_idxs[idx + 4] };
+    if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], outputs[0], outputs, 1)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL) {
+        for (const ggml_tensor * t : { tbl, snk, rel, mask }) {
+            if (ggml_metal_fusion_overlap(add, t)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // dst[kv, tt, h, s] = cast((table[rel[kv, t], h, t] - sink[h, t]) + mask[kv, tt, ., s]), t = tt + s*(T/S)
 static bool ggml_metal_fusion_check_relbias(
         const ggml_metal_fusion       * fusion,
@@ -1600,6 +1663,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SITU,       ops_situ,           {}, true, ggml_metal_fusion_check_situ },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias,        {}, true, ggml_metal_fusion_check_relbias },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias_cast,   {}, true, ggml_metal_fusion_check_relbias },
+    { GGML_METAL_FUSION_RELBIAS,    ops_relbias_pre,    {}, true, ggml_metal_fusion_check_relbias_pre },
     { GGML_METAL_FUSION_CONV_DYN,   ops_conv_dyn,       {}, true, ggml_metal_fusion_check_conv_dyn },
     { GGML_METAL_FUSION_CONV_DYN,   ops_conv_dyn_xt,    {}, true, ggml_metal_fusion_check_conv_dyn },
     { GGML_METAL_FUSION_MIX,        ops_mix_cat,        {}, true, ggml_metal_fusion_check_mix },
