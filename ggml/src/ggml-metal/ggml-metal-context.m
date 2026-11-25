@@ -1128,6 +1128,10 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
             ggml_metal_op_end_encoder(ctx_op);
 
+            // the main command buffer was enqueued before this block: commit it (empty) now, otherwise every
+            // command buffer created here queues behind it and waitUntilCompleted never returns
+            [cmd_buf commit];
+
             for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                 const struct ggml_tensor * n0 = ggml_metal_op_node(ctx_op, idx);
                 if ((n0->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -1202,9 +1206,11 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             }
         }
 
+        const bool committed = ctx->prof_ops_now && ctx->prof_f;
+
         ggml_metal_op_free(ctx_op);
 
-        if (ctx->enc_commit && (cb_idx < 2 || ctx->abort_callback == NULL)) {
+        if (ctx->enc_commit && !committed && (cb_idx < 2 || ctx->abort_callback == NULL)) {
             [cmd_buf commit];
         }
     });
