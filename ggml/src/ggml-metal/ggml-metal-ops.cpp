@@ -5697,16 +5697,17 @@ int ggml_metal_op_conv_dyn_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
 }
 
 int ggml_metal_op_mix_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
-    // layouts: 7 / 6 ops with CONT + REPEAT (realugbun), 6 / 4 ops with the transposed concat (Unsloth, see ops_mix_xt_*)
-    const bool xt  = n_ops == 4 || (n_ops == 6 && ctx->node(idx + 1)->op == GGML_OP_CONCAT);
-    const bool cat = xt ? n_ops == 6 : n_ops == 7;
+    // layouts: 7 / 6 ops with CONT + REPEAT (realugbun); the transposed concat without a CONT (Unsloth, see
+    // ops_mix_xt_*): 6 / 4 ops for one token, 7 / 5 ops with the REPEAT of the queries for 2+ tokens
+    const bool xt  = ctx->node(idx + 1)->op != GGML_OP_CONT && ctx->node(idx + 2)->op != GGML_OP_CONT;
+    const bool cat = ctx->node(idx + 1)->op == GGML_OP_CONCAT;
     const ggml_tensor * rms = ctx->node(idx);
     const ggml_tensor * st  = cat ? ctx->node(idx + (xt ? 2 : 1)) : rms;
     const ggml_tensor * mm1 = ctx->node(idx + n_ops - 3);
     const ggml_tensor * sm  = ctx->node(idx + n_ops - 2);
     ggml_tensor       * out = ctx->node(idx + n_ops - 1);
     const ggml_tensor * x   = rms->src[0];
-    const ggml_tensor * q   = xt ? mm1->src[1] : mm1->src[1]->src[0]; // REPEAT(q) in the realugbun layout
+    const ggml_tensor * q   = mm1->src[1]->op == GGML_OP_REPEAT ? mm1->src[1]->src[0] : mm1->src[1]; // broadcast over tokens
     const ggml_tensor * p   = cat ? st->src[0] : x;
 
     ggml_metal_op_fused_barrier_check(ctx, idx, n_ops);

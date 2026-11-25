@@ -1226,6 +1226,13 @@ static const std::vector<ggml_op> ops_mix_xt_cat = {
 static const std::vector<ggml_op> ops_mix_xt_one = {
     GGML_OP_RMS_NORM, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT
 };
+// with 2+ tokens (speculative verify) mix() repeats the queries over the tokens; DFS emits the REPEAT after the stacks
+static const std::vector<ggml_op> ops_mix_xt_cat_rep = {
+    GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT
+};
+static const std::vector<ggml_op> ops_mix_xt_one_rep = {
+    GGML_OP_RMS_NORM, GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT
+};
 
 static bool ggml_metal_fusion_check_mix_xt(
         const ggml_metal_fusion       * fusion,
@@ -1237,8 +1244,9 @@ static bool ggml_metal_fusion_check_mix_xt(
     if (ggml_metal_ink_fuse_off("mix")) {
         return false;
     }
-    const bool cat = fusion->ops.size() == ops_mix_xt_cat.size();
-    const int  o   = cat ? 2 : 0;
+    const bool cat = nodes[1]->op == GGML_OP_CONCAT;
+    const bool rep = fusion->ops[cat ? 3 : 1] == GGML_OP_REPEAT;
+    const int  o   = (cat ? 2 : 0) + (rep ? 1 : 0);
     const ggml_tensor * rms = nodes[0];
     const ggml_tensor * stt = cat ? nodes[1] : nullptr;  // transposed states [L, n, T]
     const ggml_tensor * st  = cat ? nodes[2] : nullptr;  // states [n, L, T]
@@ -1247,7 +1255,13 @@ static bool ggml_metal_fusion_check_mix_xt(
     const ggml_tensor * mm2 = nodes[3 + o];
 
     const ggml_tensor * x = rms->src[0];
-    const ggml_tensor * q = mm1->src[1];
+    // the kernel broadcasts the queries over the tokens: with REPEAT, read its source
+    const ggml_tensor * qr = rep ? nodes[o] : nullptr;
+    if (rep && (mm1->src[1] != qr || !qr->src[0] || qr->ne[2] != x->ne[2] || qr->ne[1] != qr->src[0]->ne[1] ||
+                qr->ne[0] != qr->src[0]->ne[0] || qr->ne[3] != 1)) {
+        return false;
+    }
+    const ggml_tensor * q = rep ? qr->src[0] : mm1->src[1];
     if (!x || !q) {
         return false;
     }
@@ -1690,6 +1704,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MIX,        ops_mix_one,        {}, true, ggml_metal_fusion_check_mix },
     { GGML_METAL_FUSION_MIX,        ops_mix_xt_cat,     {}, true, ggml_metal_fusion_check_mix_xt },
     { GGML_METAL_FUSION_MIX,        ops_mix_xt_one,     {}, true, ggml_metal_fusion_check_mix_xt },
+    { GGML_METAL_FUSION_MIX,        ops_mix_xt_cat_rep, {}, true, ggml_metal_fusion_check_mix_xt },
+    { GGML_METAL_FUSION_MIX,        ops_mix_xt_one_rep, {}, true, ggml_metal_fusion_check_mix_xt },
     { GGML_METAL_FUSION_L2_CLIP, ops_l2_clip_scaled, {}, true, ggml_metal_fusion_check_l2_clip },
     { GGML_METAL_FUSION_L2_CLIP, ops_l2_clip_hoisted,        {}, true, ggml_metal_fusion_check_l2_clip },
     { GGML_METAL_FUSION_L2_CLIP, ops_l2_clip_hoisted_scaled, {}, true, ggml_metal_fusion_check_l2_clip },
