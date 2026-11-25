@@ -573,7 +573,7 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
         }
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CONV_DYN) {
             ctx->count_fusions(fusion);
-            return ggml_metal_op_conv_dyn_fused(ctx, idx);
+            return ggml_metal_op_conv_dyn_fused(ctx, idx, n);
         }
     }
 
@@ -5563,20 +5563,21 @@ int ggml_metal_op_ctrl_tail_fused(ggml_metal_op_t ctx, int idx) {
     return 6;
 }
 
-int ggml_metal_op_conv_dyn_fused(ggml_metal_op_t ctx, int idx) {
+// n_ops: 17 (one CONT per lag) or 14 (one shared CONT, Unsloth's layout); the first MUL is node 4 in both
+int ggml_metal_op_conv_dyn_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
     const ggml_tensor * x    = ctx->node(idx + 0);
     ggml_tensor       * cpy  = ctx->node(idx + 1);
     const ggml_tensor * conv = ctx->node(idx + 2);
     const ggml_tensor * mul0 = ctx->node(idx + 4);
-    const ggml_tensor * fin  = ctx->node(idx + 15);
-    ggml_tensor       * scl  = ctx->node(idx + 16);
+    const ggml_tensor * fin  = ctx->node(idx + n_ops - 2);
+    ggml_tensor       * scl  = ctx->node(idx + n_ops - 1);
     const ggml_tensor * past = x->src[0];
     const ggml_tensor * cur  = x->src[1];
     const ggml_tensor * w    = conv->src[1];
     const ggml_tensor * tap  = mul0->src[1];
     const ggml_tensor * r    = fin->src[0];
 
-    ggml_metal_op_fused_barrier_check(ctx, idx, 17);
+    ggml_metal_op_fused_barrier_check(ctx, idx, n_ops);
 
     ggml_metal_kargs_conv_dyn args = {
         (int32_t) x->ne[1], (int32_t) conv->ne[1], (int32_t) tap->ne[1],
@@ -5596,18 +5597,20 @@ int ggml_metal_op_conv_dyn_fused(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scl),  7);
     const int n = args.n_c*args.n_t, nth = 256;
     ggml_metal_encoder_dispatch_threadgroups(enc, (n + nth - 1)/nth, 1, 1, nth, 1, 1);
-    return 17;
+    return n_ops;
 }
 
 int ggml_metal_op_mix_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
-    const bool cat = n_ops == 7;
+    // layouts: 7 / 6 ops with CONT + REPEAT (realugbun), 6 / 4 ops with the transposed concat (Unsloth, see ops_mix_xt_*)
+    const bool xt  = n_ops == 4 || (n_ops == 6 && ctx->node(idx + 1)->op == GGML_OP_CONCAT);
+    const bool cat = xt ? n_ops == 6 : n_ops == 7;
     const ggml_tensor * rms = ctx->node(idx);
-    const ggml_tensor * st  = cat ? ctx->node(idx + 1) : rms;
-    const ggml_tensor * rp  = ctx->node(idx + (cat ? 3 : 2));
-    const ggml_tensor * sm  = ctx->node(idx + (cat ? 5 : 4));
+    const ggml_tensor * st  = cat ? ctx->node(idx + (xt ? 2 : 1)) : rms;
+    const ggml_tensor * mm1 = ctx->node(idx + n_ops - 3);
+    const ggml_tensor * sm  = ctx->node(idx + n_ops - 2);
     ggml_tensor       * out = ctx->node(idx + n_ops - 1);
     const ggml_tensor * x   = rms->src[0];
-    const ggml_tensor * q   = rp->src[0];
+    const ggml_tensor * q   = xt ? mm1->src[1] : mm1->src[1]->src[0]; // REPEAT(q) in the realugbun layout
     const ggml_tensor * p   = cat ? st->src[0] : x;
 
     ggml_metal_op_fused_barrier_check(ctx, idx, n_ops);
@@ -5687,8 +5690,9 @@ int ggml_metal_op_relbias_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rel), 3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(msk), 4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cpy), 5);
-    const int n = args.n_kv*args.n_tt*args.n_h*args.n_s, nth = 256;
-    ggml_metal_encoder_dispatch_threadgroups(enc, (n + nth - 1)/nth, 1, 1, nth, 1, 1);
+    // 3D grid (kv blocks, rows, heads x streams): a flat index over all four overflows int32 at long context
+    const int nth = 256;
+    ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_kv + nth - 1)/nth, args.n_tt, args.n_h*args.n_s, nth, 1, 1);
     return n_ops;
 }
 
@@ -5697,12 +5701,15 @@ int ggml_metal_op_l2_clip_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-    const int o = n_ops == 9 ? 1 : 0;
+    // leading MUL (scaled) or not; the FILL in the chain (9 / 8 ops) or hoisted out of it (8 / 7 ops)
     const ggml_tensor * first = ctx->node(idx);
+    const int o = first->op == GGML_OP_MUL ? 1 : 0;
+    const int h = n_ops == 7 + o ? 1 : 0;
     const ggml_tensor * scl   = ctx->node(idx + o + 3);
-    const ggml_tensor * fil   = ctx->node(idx + o + 4);
-    const ggml_tensor * clp   = ctx->node(idx + o + 6);
-    ggml_tensor       * out   = ctx->node(idx + o + 7);
+    const ggml_tensor * div   = ctx->node(idx + o + 5 - h);
+    const ggml_tensor * fil   = h ? div->src[0] : ctx->node(idx + o + 4);
+    const ggml_tensor * clp   = ctx->node(idx + o + 6 - h);
+    ggml_tensor       * out   = ctx->node(idx + n_ops - 1);
 
     const ggml_tensor * x = first->src[0];
     const ggml_tensor * s = nullptr;

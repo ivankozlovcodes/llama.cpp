@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -864,6 +865,25 @@ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_A
 
 // ---- Inkling 2 glue chains (ported from the CUDA fusions of realugbun/llama.cpp, branch inkling2-speed) ----
 
+// GGML_METAL_NO_INK_FUSE=all, or a comma list of clip,conv,dyn,ctrl,situ,relbias,mix: turn those Inkling fusions off
+// (for A/B and for checking each fusion against the unfused graph); the stock fusions are not affected
+static bool ggml_metal_ink_fuse_off(const char * name) {
+    static const char * env = getenv("GGML_METAL_NO_INK_FUSE");
+    if (!env) {
+        return false;
+    }
+    if (strcmp(env, "all") == 0) {
+        return true;
+    }
+    const size_t n = strlen(name);
+    for (const char * p = env; (p = strstr(p, name)) != nullptr; p += n) {
+        if ((p == env || p[-1] == ',') && (p[n] == '\0' || p[n] == ',')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // the raw node range of a chain, without the views of tensors computed before it (they only name memory)
 static bool ggml_metal_fusion_can_fuse_raw(const ggml_cgraph * gf, int j0, int j1, const int * outputs, int n_outputs) {
     std::vector<int>     raw;
@@ -901,6 +921,9 @@ static bool ggml_metal_fusion_check_conv_state(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_ink_fuse_off("conv")) {
+        return false;
+    }
     const bool has_res = fusion->ops.size() == 6;
     const ggml_tensor * x    = nodes[0];
     const ggml_tensor * cpy  = nodes[1];
@@ -986,6 +1009,18 @@ static const std::vector<ggml_op> ops_conv_dyn = {
     GGML_OP_ADD, GGML_OP_SCALE
 };
 
+// Unsloth's convolve() (unslothai/llama.cpp mix): the inputs are made channel-major once, xt = cont(transpose(x)),
+// and each lag window is a row-offset view of xt, so there is one CONT instead of one per lag
+static const std::vector<ggml_op> ops_conv_dyn_xt = {
+    GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV,
+    GGML_OP_CONT,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_ADD, GGML_OP_SCALE
+};
+
 static const ggml_tensor * ggml_metal_fusion_unview(const ggml_tensor * t) {
     while (t && ggml_op_is_empty(t->op) && t->op != GGML_OP_NONE) {
         t = t->src[0];
@@ -1001,12 +1036,17 @@ static bool ggml_metal_fusion_check_conv_dyn(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
-    GGML_UNUSED(fusion);
+    if (ggml_metal_ink_fuse_off("dyn")) {
+        return false;
+    }
+    // per-lag CONT layout (17 ops) or the shared-xt layout (14 ops)
+    const bool xt_layout = fusion->ops.size() == ops_conv_dyn_xt.size();
+    const int  n_ops     = (int) fusion->ops.size();
     const ggml_tensor * x    = nodes[0];
     const ggml_tensor * cpy  = nodes[1];
     const ggml_tensor * conv = nodes[2];
-    const ggml_tensor * fin  = nodes[15];
-    const ggml_tensor * scl  = nodes[16];
+    const ggml_tensor * fin  = nodes[n_ops - 2];
+    const ggml_tensor * scl  = nodes[n_ops - 1];
     if (conv->src[0] != x || scl->src[0] != fin || ggml_get_op_params_i32(x, 0) != 0) {
         return false;
     }
@@ -1025,19 +1065,37 @@ static bool ggml_metal_fusion_check_conv_dyn(
     const ggml_tensor * prev = conv;
     const ggml_tensor * tap0 = nullptr;
     int64_t n_h = 0;
-    for (int l = 0; l < 4; ++l) {
-        const ggml_tensor * ct  = nodes[3 + 3*l];
-        const ggml_tensor * mul = nodes[4 + 3*l];
-        const ggml_tensor * add = nodes[5 + 3*l];
-        // ct = cont(transpose(view(x, offset (d - 1 - l) floats)))
-        const ggml_tensor * tr = ct->src[0];
-        if (!tr || tr->op != GGML_OP_TRANSPOSE || !tr->src[0] || tr->src[0]->op != GGML_OP_VIEW || tr->src[0]->src[0] != x ||
-            tr->src[0]->view_offs != (size_t) (d - 1 - l)*sizeof(float)) {
+    // shared-xt layout: xt = cont(transpose(x)), [n_c, d - 1 + n_t, n_s]
+    const ggml_tensor * xt = xt_layout ? nodes[3] : nullptr;
+    if (xt_layout) {
+        const ggml_tensor * tr = xt->src[0];
+        if (!tr || tr->op != GGML_OP_TRANSPOSE || tr->src[0] != x || xt->type != GGML_TYPE_F32 ||
+            xt->ne[0] != n_c || xt->ne[1] != x->ne[0] || !ggml_is_contiguous(xt)) {
             return false;
         }
-        if (ggml_metal_fusion_unview(mul->src[0]) != ct || ggml_metal_fusion_unview(add->src[0]) != prev ||
-            ggml_metal_fusion_unview(add->src[1]) != mul) {
-            return false;
+    }
+    for (int l = 0; l < 4; ++l) {
+        const ggml_tensor * mul = nodes[xt_layout ? 4 + 2*l : 4 + 3*l];
+        const ggml_tensor * add = nodes[xt_layout ? 5 + 2*l : 5 + 3*l];
+        if (xt_layout) {
+            // window = view(xt) starting at row d - 1 - l: x[t + d - 1 - l, c] for token t, as in the per-lag layout
+            const ggml_tensor * win = mul->src[0];
+            if (!win || win->op != GGML_OP_VIEW || win->view_src != xt || win->view_offs != (size_t) (d - 1 - l)*xt->nb[1] ||
+                win->nb[2] != xt->nb[1] || ggml_metal_fusion_unview(add->src[0]) != prev || ggml_metal_fusion_unview(add->src[1]) != mul) {
+                return false;
+            }
+        } else {
+            const ggml_tensor * ct = nodes[3 + 3*l];
+            // ct = cont(transpose(view(x, offset (d - 1 - l) floats)))
+            const ggml_tensor * tr = ct->src[0];
+            if (!tr || tr->op != GGML_OP_TRANSPOSE || !tr->src[0] || tr->src[0]->op != GGML_OP_VIEW || tr->src[0]->src[0] != x ||
+                tr->src[0]->view_offs != (size_t) (d - 1 - l)*sizeof(float)) {
+                return false;
+            }
+            if (ggml_metal_fusion_unview(mul->src[0]) != ct || ggml_metal_fusion_unview(add->src[0]) != prev ||
+                ggml_metal_fusion_unview(add->src[1]) != mul) {
+                return false;
+            }
         }
         const ggml_tensor * tap = mul->src[1];
         if (tap->op != GGML_OP_VIEW || tap->ne[0] != 1 || tap->type != GGML_TYPE_F32) {
@@ -1061,8 +1119,8 @@ static bool ggml_metal_fusion_check_conv_dyn(
     if (r->type != GGML_TYPE_F32 || !ggml_is_contiguous(r) || ggml_nelements(r) != n_c*n_t || !ggml_is_contiguous(scl)) {
         return false;
     }
-    int outputs[2] = { node_idxs[idx + 1], node_idxs[idx + 16] };
-    if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], node_idxs[idx + 16], outputs, 2)) {
+    int outputs[2] = { node_idxs[idx + 1], node_idxs[idx + n_ops - 1] };
+    if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], node_idxs[idx + n_ops - 1], outputs, 2)) {
         return false;
     }
     if (mode == GGML_METAL_FUSION_FULL) {
@@ -1094,6 +1152,9 @@ static bool ggml_metal_fusion_check_mix(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_ink_fuse_off("mix")) {
+        return false;
+    }
     const bool cat = fusion->ops.size() == 7;
     const ggml_tensor * rms = nodes[0];
     const ggml_tensor * st  = cat ? nodes[1] : rms;
@@ -1144,6 +1205,92 @@ static bool ggml_metal_fusion_check_mix(
     return true;
 }
 
+// Unsloth's mix() (unslothai/llama.cpp mix): the stack and its transpose are concatenated directly (no CONT), and one
+// token broadcasts the queries as is (no REPEAT). The graph emits the transposed concat first:
+//   RMS_NORM, CONCAT(stack_t, rms_t, 0), CONCAT(stack, rms, 1), MUL_MAT(states, q), SOFT_MAX, MUL_MAT(states_t, scores)
+// and, with no earlier blocks, RMS_NORM, MUL_MAT, SOFT_MAX, MUL_MAT.
+// The fused kernel reads the stack (not its transpose) and x, and normalizes x itself: the same y as the chain.
+static const std::vector<ggml_op> ops_mix_xt_cat = {
+    GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT
+};
+static const std::vector<ggml_op> ops_mix_xt_one = {
+    GGML_OP_RMS_NORM, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT
+};
+
+static bool ggml_metal_fusion_check_mix_xt(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_ink_fuse_off("mix")) {
+        return false;
+    }
+    const bool cat = fusion->ops.size() == ops_mix_xt_cat.size();
+    const int  o   = cat ? 2 : 0;
+    const ggml_tensor * rms = nodes[0];
+    const ggml_tensor * stt = cat ? nodes[1] : nullptr;  // transposed states [L, n, T]
+    const ggml_tensor * st  = cat ? nodes[2] : nullptr;  // states [n, L, T]
+    const ggml_tensor * mm1 = nodes[1 + o];
+    const ggml_tensor * sm  = nodes[2 + o];
+    const ggml_tensor * mm2 = nodes[3 + o];
+
+    const ggml_tensor * x = rms->src[0];
+    const ggml_tensor * q = mm1->src[1];
+    if (!x || !q) {
+        return false;
+    }
+    const int64_t n = x->ne[0], T = x->ne[2], nq = q->ne[1];
+
+    // the states and their transpose: with a prefix, the two concats over it; without, rms itself and a reshape of it
+    const ggml_tensor * states   = cat ? st : rms;
+    const ggml_tensor * states_t = mm2->src[0];
+    if (cat) {
+        if (st->src[1] != rms || ggml_get_op_params_i32(st, 0) != 1 || stt != states_t || ggml_get_op_params_i32(stt, 0) != 0 ||
+            ggml_metal_fusion_unview(stt->src[1]) != rms) {
+            return false;
+        }
+    } else if (ggml_metal_fusion_unview(states_t) != rms) {
+        return false;
+    }
+    const int64_t L = states->ne[1];
+    if (mm1->src[0] != states || sm->src[0] != mm1 || sm->src[1] != nullptr || sm->src[2] != nullptr || mm2->src[1] != sm ||
+        states_t->ne[0] != L || states_t->ne[1] != n || states_t->ne[2] != T) {
+        return false;
+    }
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) sm->op_params + 1, sizeof(float));
+    // the kernel is written for n = 2304 (576 float4 threads), at most 4 queries and 16 states
+    if (max_bias != 0.0f || n != 2304 || x->ne[1] != 1 || x->nb[0] != sizeof(float) || x->type != GGML_TYPE_F32 ||
+        q->type != GGML_TYPE_F32 || !ggml_is_contiguous(q) || q->ne[0] != n || q->ne[2] != 1 || nq > 4 || L > 16 ||
+        states->type != GGML_TYPE_F32 || mm2->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm2) ||
+        mm2->ne[0] != n || mm2->ne[1] != nq || mm2->ne[2] != T) {
+        return false;
+    }
+    if (cat) {
+        const ggml_tensor * p = st->src[0];
+        if (p->type != GGML_TYPE_F32 || p->nb[0] != sizeof(float) || p->ne[0] != n || p->ne[1] != L - 1 || p->ne[2] != T ||
+            p->nb[1] % 16 != 0 || p->nb[2] % 16 != 0) {
+            return false;
+        }
+    }
+    if (x->nb[2] % 16 != 0) {
+        return false;
+    }
+    // only y leaves the chain: rms, the states and their transpose must have no other consumer
+    int outputs[1] = { node_idxs[idx + (int) fusion->ops.size() - 1] };
+    if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], outputs[0], outputs, 1)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_fusion_overlap(mm2, x) || ggml_metal_fusion_overlap(mm2, q) || (cat && ggml_metal_fusion_overlap(mm2, st->src[0]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static const std::vector<ggml_op> ops_ctrl_tail = {
     GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD
 };
@@ -1156,6 +1303,9 @@ static bool ggml_metal_fusion_check_ctrl_tail(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_ink_fuse_off("ctrl")) {
+        return false;
+    }
     const ggml_tensor * tf  = nodes[0];
     const ggml_tensor * mf  = nodes[1];
     const ggml_tensor * sub = nodes[2];
@@ -1208,6 +1358,9 @@ static bool ggml_metal_fusion_check_situ(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_ink_fuse_off("situ")) {
+        return false;
+    }
     const ggml_tensor * sg0 = nodes[0], * tg = nodes[1], * sg1 = nodes[2], * sig = nodes[3], * act = nodes[4];
     const ggml_tensor * su0 = nodes[5], * tu = nodes[6], * su1 = nodes[7], * out = nodes[8];
     if (ggml_get_unary_op(tg) != GGML_UNARY_OP_TANH || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
@@ -1254,6 +1407,9 @@ static bool ggml_metal_fusion_check_relbias(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_ink_fuse_off("relbias")) {
+        return false;
+    }
     const bool cast = fusion->ops.size() == 7;
     const int  n_ops = (int) fusion->ops.size();
     const ggml_tensor * sub = nodes[0], * c0 = nodes[1], * gr = nodes[2], * c1 = nodes[3];
@@ -1318,6 +1474,14 @@ static const std::vector<ggml_op> ops_l2_clip = {
 static const std::vector<ggml_op> ops_l2_clip_scaled = {
     GGML_OP_MUL, GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL
 };
+// the threshold filled once per graph outside the chain (Unsloth's clip(): clip_limits): DIV(fill, norm) with the FILL
+// computed earlier, so the chain itself has no FILL
+static const std::vector<ggml_op> ops_l2_clip_hoisted = {
+    GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL
+};
+static const std::vector<ggml_op> ops_l2_clip_hoisted_scaled = {
+    GGML_OP_MUL, GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL
+};
 
 // y = x [* s]; out = y * clamp(thr / (sqrt(sum_rows(y^2)) + eps), 0, 1)
 static bool ggml_metal_fusion_check_l2_clip(
@@ -1327,20 +1491,29 @@ static bool ggml_metal_fusion_check_l2_clip(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_ink_fuse_off("clip")) {
+        return false;
+    }
     GGML_UNUSED(mode);
-    const int o = (int) fusion->ops.size() == 9 ? 1 : 0;
+    // leading MUL (scaled) or not; FILL inside the chain or hoisted out of it (the threshold tensor of an earlier FILL)
+    const int  o       = fusion->ops[0] == GGML_OP_MUL ? 1 : 0;
+    const bool hoisted = (int) fusion->ops.size() == 7 + o;
+    const int  h       = hoisted ? 1 : 0;
     const ggml_tensor * y    = o ? nodes[0] : nodes[0]->src[0];
     const ggml_tensor * sqr  = nodes[o + 0];
     const ggml_tensor * sum  = nodes[o + 1];
     const ggml_tensor * sqt  = nodes[o + 2];
     const ggml_tensor * scl  = nodes[o + 3];
-    const ggml_tensor * fil  = nodes[o + 4];
-    const ggml_tensor * div  = nodes[o + 5];
-    const ggml_tensor * clp  = nodes[o + 6];
-    const ggml_tensor * out  = nodes[o + 7];
+    const ggml_tensor * div  = nodes[o + 5 - h];
+    const ggml_tensor * fil  = hoisted ? div->src[0] : nodes[o + 4];
+    const ggml_tensor * clp  = nodes[o + 6 - h];
+    const ggml_tensor * out  = nodes[o + 7 - h];
 
+    if (!fil || fil->op != GGML_OP_FILL || fil->type != GGML_TYPE_F32 || !ggml_are_same_shape(fil, scl)) {
+        return false;
+    }
     if (sqr->src[0] != y || sum->src[0] != sqr || sqt->src[0] != sum || scl->src[0] != sqt ||
-        fil->src[0] != scl || div->src[0] != fil || div->src[1] != scl || clp->src[0] != div) {
+        (!hoisted && fil->src[0] != scl) || div->src[0] != fil || div->src[1] != scl || clp->src[0] != div) {
         return false;
     }
     if (!((out->src[0] == y && out->src[1] == clp) || (out->src[1] == y && out->src[0] == clp))) {
@@ -1428,9 +1601,14 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias,        {}, true, ggml_metal_fusion_check_relbias },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias_cast,   {}, true, ggml_metal_fusion_check_relbias },
     { GGML_METAL_FUSION_CONV_DYN,   ops_conv_dyn,       {}, true, ggml_metal_fusion_check_conv_dyn },
+    { GGML_METAL_FUSION_CONV_DYN,   ops_conv_dyn_xt,    {}, true, ggml_metal_fusion_check_conv_dyn },
     { GGML_METAL_FUSION_MIX,        ops_mix_cat,        {}, true, ggml_metal_fusion_check_mix },
     { GGML_METAL_FUSION_MIX,        ops_mix_one,        {}, true, ggml_metal_fusion_check_mix },
+    { GGML_METAL_FUSION_MIX,        ops_mix_xt_cat,     {}, true, ggml_metal_fusion_check_mix_xt },
+    { GGML_METAL_FUSION_MIX,        ops_mix_xt_one,     {}, true, ggml_metal_fusion_check_mix_xt },
     { GGML_METAL_FUSION_L2_CLIP, ops_l2_clip_scaled, {}, true, ggml_metal_fusion_check_l2_clip },
+    { GGML_METAL_FUSION_L2_CLIP, ops_l2_clip_hoisted,        {}, true, ggml_metal_fusion_check_l2_clip },
+    { GGML_METAL_FUSION_L2_CLIP, ops_l2_clip_hoisted_scaled, {}, true, ggml_metal_fusion_check_l2_clip },
 };
 
 // ---- alloc deps -----------------------------------------------------------
