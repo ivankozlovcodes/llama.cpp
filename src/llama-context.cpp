@@ -1002,6 +1002,8 @@ void llama_context::sched_reserve() {
 }
 
 static FILE * llama_prof_file();
+static std::string & llama_prof_topk_buf();
+static int llama_prof_topk_ntok();
 
 void llama_context::synchronize() {
     if (!sched) {
@@ -1016,6 +1018,20 @@ void llama_context::synchronize() {
     if (pf) {
         const int64_t pt1 = ggml_time_us();
         fprintf(pf, "{\"m\":\"sync\",\"queued\":%d,\"sync_us\":%lld,\"t_us\":%lld}\n", (int) n_queued_tokens, (long long) (pt1 - pt0), (long long) pt1);
+    }
+
+    // LLAMA_PROF_TOPK=<file>: one JSON line per synchronized graph with the expert ids of every MoE layer (graph order),
+    // collected by the eval callback set in process_ubatch
+    {
+        static FILE * ft = [] {
+            const char * p = getenv("LLAMA_PROF_TOPK");
+            return p && *p ? fopen(p, "a") : (FILE *) nullptr;
+        }();
+        if (ft && !llama_prof_topk_buf().empty()) {
+            fprintf(ft, "{\"ntok\":%d,\"layers\":[%s]}\n", llama_prof_topk_ntok(), llama_prof_topk_buf().c_str() + 1);
+            fflush(ft);
+            llama_prof_topk_buf().clear();
+        }
     }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
@@ -1893,6 +1909,32 @@ static FILE * llama_prof_file() {
     return f;
 }
 
+static std::string & llama_prof_topk_buf() { static std::string b; return b; }
+static int & llama_prof_topk_ntok_ref() { static int n = 0; return n; }
+static int llama_prof_topk_ntok() { return llama_prof_topk_ntok_ref(); }
+
+// eval callback: ask for the ffn_moe_topk tensors, append their ids when computed
+static bool llama_prof_topk_cb(struct ggml_tensor * t, bool ask, void * /*user_data*/) {
+    const bool want = strncmp(t->name, "ffn_moe_topk", 12) == 0 && t->type == GGML_TYPE_I32;
+    if (ask) {
+        return want;
+    }
+    if (want) {
+        // ffn_moe_topk is a view of the argsort output (rows nb[1] apart), so read each token's k ids on its own
+        const int64_t k = t->ne[0], nt = t->ne[1];
+        std::vector<int32_t> ids(k*nt);
+        for (int64_t i = 0; i < nt; ++i) {
+            ggml_backend_tensor_get(t, ids.data() + i*k, i*t->nb[1], k*sizeof(int32_t));
+        }
+        std::string & b = llama_prof_topk_buf();
+        b += ",[\""; b += t->name; b += "\"";
+        for (int32_t v : ids) { b += ","; b += std::to_string(v); }
+        b += "]";
+        llama_prof_topk_ntok_ref() = (int) t->ne[1];
+    }
+    return true;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     FILE * pf = llama_prof_file();
     const int64_t pt0 = pf ? ggml_time_us() : 0;
@@ -1929,7 +1971,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        {
+            static const bool topk = getenv("LLAMA_PROF_TOPK") != nullptr;
+            if (topk) {
+                ggml_backend_sched_set_eval_callback(sched.get(), llama_prof_topk_cb, nullptr);
+            } else {
+                ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+            }
+        }
 
         p_reuse = false;
         const int64_t pt_b0 = pf ? ggml_time_us() : 0;
