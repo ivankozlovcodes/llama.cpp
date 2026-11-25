@@ -813,7 +813,8 @@ kernel void kernel_inkling2_relbias(
     const float sk = *((device const float *) (snk + (uint64_t) h*args.snk_nb1 + (uint64_t) t*args.snk_nb2));
     device const char * mr = mask + (uint64_t) tt*args.m_nb1 + (uint64_t) (args.m_ne2 == 1 ? 0 : h)*args.m_nb2 + (uint64_t) s*args.m_nb3;
     const float m  = args.m_f16 ? (float) ((device const half *) mr)[kv] : ((device const float *) mr)[kv];
-    const float v  = (b - sk) + m;
+    const float bs = args.pre_f16 ? (float) (half) (b - sk) : (b - sk);
+    const float v  = bs + m;
     device char * dr = dst + (uint64_t) tt*args.d_nb1 + (uint64_t) h*args.d_nb2 + (uint64_t) s*args.d_nb3;
     if (args.d_f16) {
         ((device half *) dr)[kv] = (half) v;
