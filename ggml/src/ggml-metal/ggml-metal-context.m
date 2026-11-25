@@ -482,7 +482,18 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     }
 
     // number of nodes encoded by the main thread (empirically determined)
-    const int n_main = MAX(64, 0.1*gf->n_nodes);
+    // GGML_METAL_N_MAIN=<n> overrides it: n >= 1 is a node count, 0 < n < 1 a fraction of the graph
+    int n_main = MAX(64, 0.1*gf->n_nodes);
+    {
+        const char * env = getenv("GGML_METAL_N_MAIN");
+        if (env) {
+            const double v = atof(env);
+            if (v > 0.0) {
+                n_main = v < 1.0 ? (int) (v*gf->n_nodes) : (int) v;
+                n_main = MAX(1, MIN(n_main, gf->n_nodes));
+            }
+        }
+    }
 
     // number of threads in addition to the main thread
     const int n_cb = ctx->n_cb;
@@ -728,6 +739,14 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx) {
 }
 
 void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
+    // GGML_METAL_N_CB=<n> overrides the number of extra command buffers the caller asks for
+    {
+        const char * env = getenv("GGML_METAL_N_CB");
+        if (env && *env) {
+            n_cb = MAX(0, atoi(env));
+        }
+    }
+
     // when fusion stats are collected the graph must be encoded by a single thread so the
     // counters are race-free; override whatever the caller requested
     if (ggml_metal_fusion_info_stats(ctx->finfo)) {
