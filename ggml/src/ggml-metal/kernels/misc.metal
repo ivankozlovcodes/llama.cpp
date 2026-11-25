@@ -797,10 +797,10 @@ kernel void kernel_inkling2_relbias(
         device const char * rel,
         device const char * mask,
         device       char * dst,
-        uint3  tgpig [[threadgroup_position_in_grid]],
-        ushort tpitg [[thread_position_in_threadgroup]],
-        ushort ntg   [[threads_per_threadgroup]]) {
-    const int kv = tgpig.x*ntg + tpitg;
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort3 ntg   [[threads_per_threadgroup]]) {
+    const int kv = tgpig.x*ntg.x + tpitg.x;
     if (kv >= args.n_kv) {
         return;
     }
