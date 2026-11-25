@@ -790,6 +790,8 @@ kernel void kernel_inkling2_situ_f32(
 }
 
 // Inkling 2 relative-position bias added to the attention mask
+// grid: x = blocks of kv, y = query row tt, z = h + n_h*s. Every index stays below n_kv, n_tt or n_h*n_s:
+// one flat index over all four overflows int32 past ~2^31 elements (e.g. 175K kv x 512 rows x 24 heads)
 kernel void kernel_inkling2_relbias(
         constant ggml_metal_kargs_relbias & args,
         device const char * tbl,
@@ -797,23 +799,24 @@ kernel void kernel_inkling2_relbias(
         device const char * rel,
         device const char * mask,
         device       char * dst,
-        uint gid [[thread_position_in_grid]]) {
-    const int n = args.n_kv*args.n_tt*args.n_h*args.n_s;
-    if ((int) gid >= n) {
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tpitg [[thread_position_in_threadgroup]],
+        ushort ntg   [[threads_per_threadgroup]]) {
+    const int kv = tgpig.x*ntg + tpitg;
+    if (kv >= args.n_kv) {
         return;
     }
-    const int kv = gid % args.n_kv;
-    const int tt = (gid / args.n_kv) % args.n_tt;
-    const int h  = (gid / (args.n_kv*args.n_tt)) % args.n_h;
-    const int s  = gid / (args.n_kv*args.n_tt*args.n_h);
+    const int tt = tgpig.y;
+    const int h  = tgpig.z % args.n_h;
+    const int s  = tgpig.z / args.n_h;
     const int t  = tt + s*args.n_tt;
-    const int r  = ((device const int32_t *) (rel + t*args.rel_nb1))[kv];
-    const float b  = ((device const float *) (tbl + h*args.tbl_nb1 + t*args.tbl_nb2))[r];
-    const float sk = *((device const float *) (snk + h*args.snk_nb1 + t*args.snk_nb2));
-    device const char * mr = mask + tt*args.m_nb1 + (args.m_ne2 == 1 ? 0 : h)*args.m_nb2 + s*args.m_nb3;
+    const int r  = ((device const int32_t *) (rel + (uint64_t) t*args.rel_nb1))[kv];
+    const float b  = ((device const float *) (tbl + (uint64_t) h*args.tbl_nb1 + (uint64_t) t*args.tbl_nb2))[r];
+    const float sk = *((device const float *) (snk + (uint64_t) h*args.snk_nb1 + (uint64_t) t*args.snk_nb2));
+    device const char * mr = mask + (uint64_t) tt*args.m_nb1 + (uint64_t) (args.m_ne2 == 1 ? 0 : h)*args.m_nb2 + (uint64_t) s*args.m_nb3;
     const float m  = args.m_f16 ? (float) ((device const half *) mr)[kv] : ((device const float *) mr)[kv];
     const float v  = (b - sk) + m;
-    device char * dr = dst + tt*args.d_nb1 + h*args.d_nb2 + s*args.d_nb3;
+    device char * dr = dst + (uint64_t) tt*args.d_nb1 + (uint64_t) h*args.d_nb2 + (uint64_t) s*args.d_nb3;
     if (args.d_f16) {
         ((device half *) dr)[kv] = (half) v;
     } else {
