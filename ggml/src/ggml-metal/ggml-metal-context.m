@@ -482,11 +482,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     }
 
     // number of nodes encoded by the main thread before its command buffer is committed
-    // 25% of the graph: with 10% (the old value) the GPU finished the first command buffer before the extra
-    // thread had encoded the rest and idled ~2.8 ms per token on Inkling-2-Mini decode (M1 Max); with 25% the
-    // in-span idle is ~0.05 ms and the later start costs ~0.6 ms (INK-7)
+    // big graphs (>= 6000 nodes, e.g. Inkling-2-Mini decode at 10.9k) take 25%: with 10% the GPU finished the first
+    // command buffer before the extra thread had encoded the rest and idled ~2.8 ms per token (M1 Max). smaller graphs
+    // (dense/MoE decode at 1.3k-3.8k nodes) keep 10%: they did not starve, and the later start only cost them 0.3-1.9% (INK-7)
     // GGML_METAL_N_MAIN=<n> overrides it: n >= 1 is a node count, 0 < n < 1 a fraction of the graph
-    int n_main = MAX(64, 0.25*gf->n_nodes);
+    int n_main = MAX(64, (gf->n_nodes >= 6000 ? 0.25 : 0.1)*gf->n_nodes);
     {
         const char * env = getenv("GGML_METAL_N_MAIN");
         if (env) {
