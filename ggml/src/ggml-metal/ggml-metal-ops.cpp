@@ -105,8 +105,10 @@ struct ggml_metal_op {
     }
 
     ~ggml_metal_op() {
-        ggml_metal_encoder_end_encoding(this->enc);
-        ggml_metal_encoder_free(this->enc);
+        if (this->enc) {
+            ggml_metal_encoder_end_encoding(this->enc);
+            ggml_metal_encoder_free(this->enc);
+        }
         ggml_mem_ranges_free(this->mem_ranges);
     }
 
@@ -198,6 +200,24 @@ int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {
     return ctx->n_nodes();
 }
 
+void ggml_metal_op_end_encoder(ggml_metal_op_t ctx) {
+    if (ctx->enc) {
+        ggml_metal_encoder_end_encoding(ctx->enc);
+        ggml_metal_encoder_free(ctx->enc);
+        ctx->enc = nullptr;
+    }
+}
+
+void ggml_metal_op_begin_encoder(ggml_metal_op_t ctx, ggml_metal_cmd_buf_t cmd_buf) {
+    ggml_metal_op_end_encoder(ctx);
+    ctx->enc = ggml_metal_encoder_init(cmd_buf, ctx->use_concurrency);
+    if (ctx->mem_ranges) {
+        ggml_mem_ranges_reset(ctx->mem_ranges);
+    }
+}
+
+ggml_tensor * ggml_metal_op_node(ggml_metal_op_t ctx, int idx) {
+    return ctx->node(idx);
 // INK-11 test switch (timing only, the output is garbage): GGML_METAL_SKIP=<comma list> does not encode the dispatches
 // of those classes, so the change in GPU span is their real in-graph cost including the barriers they add.
 // classes: experts (MUL_MAT_ID, incl. the fused expert scale), q8 (MUL_MAT q8_0 weights), f32w (MUL_MAT f32 weights),
