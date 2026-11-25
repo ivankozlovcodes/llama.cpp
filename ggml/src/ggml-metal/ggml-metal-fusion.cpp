@@ -1450,7 +1450,12 @@ static bool ggml_metal_fusion_check_relbias_pre(
     }
     // the CPY writes into a tensor made outside the chain (a view of it), so it is listed as an output to pass the
     // view check; the fused kernel does not write it, so the ADD must be its only consumer
-    if (ggml_node_get_use_count(gf, node_idxs[idx + 3]) != 1) {
+    // (the CPY node is a view of its destination and can list itself as a source: that is not a consumer)
+    int self_uses = 0;
+    for (int k = 0; k < GGML_MAX_SRC; ++k) {
+        self_uses += cpy->src[k] == cpy;
+    }
+    if (ggml_node_get_use_count(gf, node_idxs[idx + 3]) - self_uses != 1) {
         return false;
     }
     int outputs[2] = { node_idxs[idx + 3], node_idxs[idx + 4] };
