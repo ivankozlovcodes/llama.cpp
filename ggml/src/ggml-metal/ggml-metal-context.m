@@ -795,7 +795,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // only graphs that came through the scheduler (graph_optimize saw them): the scheduler calls graph_optimize on
         // every (re)allocation, so an unchanged graph_gen means the graph was reused as is. the check before commit is
         // O(1); the full fingerprint (~0.5 ms at 10.9k nodes) is computed after the commit as a safety net
-        const bool pre_allowed = ctx->pre_mode > 0 && !use_capture && !ctx->capture_started && ctx->debug_graph == 0 &&
+        const bool pre_allowed = ctx->pre_mode > 0 && !ctx->prof_ops_now && !use_capture && !ctx->capture_started && ctx->debug_graph == 0 &&
                 gf == ctx->opt_gf && !ggml_metal_fusion_info_stats(ctx->finfo) && (ctx->abort_callback == NULL || n_cb < 2);
 
         bool hit = false;
