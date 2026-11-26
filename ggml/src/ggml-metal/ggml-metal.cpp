@@ -651,29 +651,31 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
     // allocator cannot reuse them while the fused kernel is still reading them
     ggml_metal_fusion_add_alloc_deps(params->user_data, params->add_alloc_dep, cgraph);
 
+    ggml_metal_t ctx = (ggml_metal_t)backend->context;
+
+    ggml_metal_graph_optimize(ctx, cgraph);
+
     // INK-11 test switch: GGML_METAL_NOALIAS=1 keeps every intermediate of a small graph (no non-view node above 2 MiB, i.e. decode)
-    // alive for the whole graph: the allocator then reuses no memory inside it, so the encoder's range checks see only true
-    // dependencies (RAW) and no WAR/WAW from aliasing. Results are unchanged (same kernels, same order), only addresses move.
+    // alive until the graph's last node (after the reorder), through the scheduler's alloc deps: the allocator then reuses no
+    // memory inside the graph, so the encoder's range checks see only true dependencies (RAW), no WAR/WAW from aliasing.
+    // Flags are untouched (fusion still applies); results are unchanged (same kernels, same order), only addresses move.
     static const bool noalias = getenv("GGML_METAL_NOALIAS") != nullptr;
-    if (noalias) {
+    if (noalias && cgraph->n_nodes > 1) {
         bool small = true;
         for (int i = 0; i < cgraph->n_nodes && small; i++) {
             const ggml_tensor * t = cgraph->nodes[i];
             small = t->view_src || ggml_nbytes(t) <= (2u << 20);
         }
         if (small) {
-            for (int i = 0; i < cgraph->n_nodes; i++) {
+            ggml_tensor * until = cgraph->nodes[cgraph->n_nodes - 1];
+            for (int i = 0; i < cgraph->n_nodes - 1; i++) {
                 ggml_tensor * t = cgraph->nodes[i];
-                if (!t->view_src) {
-                    t->flags |= GGML_TENSOR_FLAG_OUTPUT;
+                if (!t->view_src && !ggml_is_empty(t)) {
+                    params->add_alloc_dep(params->user_data, t, until);
                 }
             }
         }
     }
-
-    ggml_metal_t ctx = (ggml_metal_t)backend->context;
-
-    ggml_metal_graph_optimize(ctx, cgraph);
 }
 
 // iOS can stop a command buffer that runs for more than a few seconds, so split the graph into shorter ones there
