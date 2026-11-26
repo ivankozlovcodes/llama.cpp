@@ -1173,6 +1173,119 @@ typedef decltype(kernel_mul_mv_t_t_4<half, half>) mul_mv_t_t_4;
 template [[host_name("kernel_mul_mv_f32_f32_4")]]   kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<float, float>;
 template [[host_name("kernel_mul_mv_f16_f32_4")]]   kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<half,  float>;
 template [[host_name("kernel_mul_mv_f16_f16_4")]]   kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<half,  half>;
+
+// INK-14: Inkling 2 loop controller, forget|gain mat-vec + tail in one dispatch. Threadgroup i (one simdgroup) takes
+// rows i (forget) and n + i (gain) of the [ne00, 2n] f32 weight with the arithmetic of kernel_mul_mv_f32_f32_4 at
+// nsg 1 / nr0 2 (the same per-row loop and the same two-stage reduction), then applies the tail exactly as
+// kernel_inkling2_ctrl_tail_f32: out = (c - tanh(f)*c) + tanh(g)*m. Bit-identical to the unfused nodes.
+kernel void kernel_inkling2_ctrl_gf_f32(
+        constant ggml_metal_kargs_ctrl_gf & args,
+        device const char * w,
+        device const char * d,
+        device const char * c,
+        device const char * m,
+        device      float * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short NSG = 1;
+    constexpr short NR0 = 2;
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NB  = 32;
+    constexpr short NF  = 16;
+    constexpr short NF4 = NF/4;
+
+    const int nb = args.ne00/NB;
+    const int i  = tgpig.x;
+
+    device const float  * y  = (device const float  *) d;
+    device const float4 * y4 = (device const float4 *) d;
+
+    device const float  * ax [NR0];
+    device const float4 * ax4[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const uint64_t offset0 = (uint64_t) (row == 0 ? i : args.n + i)*args.nb01;
+        ax [row] = (device const float  *) (w + offset0);
+        ax4[row] = (device const float4 *) (w + offset0);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NF);
+    const short il = tiisg%(NW/NF);
+
+    const int ib0 = sgitg*NF + ix;
+
+    float4 yl4[NF4];
+
+    device const float4 * yb4 = y4 + (ib0*NB + il*NF)/4;
+
+    for (int ib = ib0; ib < nb; ib += NSG*NF) {
+        for (short k = 0; k < NF4; ++k) {
+            yl4[k] = yb4[k];
+        }
+
+        for (short row = 0; row < NR0; row++) {
+            device const float4 * xb4 = ax4[row] + (ib*NB + il*NF)/4;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short k = 0; k < NF4; ++k) {
+                sumq += dot(float4(xb4[k]), float4(yl4[k]));
+            }
+
+            sumf[row] += sumq;
+        }
+
+        yb4 += NSG*NF*NW/4;
+    }
+
+    for (int k = nb*NB + sgitg*NW + tiisg; k < args.ne00; k += NW*NSG) {
+        for (short row = 0; row < NR0; row++) {
+            sumf[row] += ax[row][k] * y[k];
+        }
+    }
+
+    // helper_mv_reduce_and_write<2>, with the two sums kept instead of stored
+    threadgroup float * shmem_f32[NR0];
+
+    for (short row = 0; row < NR0; ++row) {
+        shmem_f32[row] = (threadgroup float *) shmem + NW*row;
+
+        if (sgitg == 0) {
+            shmem_f32[row][tiisg] = 0.0f;
+        }
+
+        sumf[row] = simd_sum(sumf[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem_f32[row][sgitg] = sumf[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot[NR0];
+    for (short row = 0; row < NR0; ++row) {
+        tot[row] = simd_sum(shmem_f32[row][tiisg]);
+    }
+
+    if (tiisg == 0 && sgitg == 0) {
+        const float cv = ((device const float *) c)[i];
+        const float tf = precise::tanh(tot[0]);
+        const float tg = precise::tanh(tot[1]);
+        const float mv = ((device const float *) m)[i];
+        // keep the roundings of the unfused MUL, SUB, MUL, ADD kernels: no contraction into fma
+        const float a  = metal::precise::fma(tf, cv, 0.0f);
+        const float b  = cv - a;
+        const float e  = metal::precise::fma(tg, mv, 0.0f);
+        dst[i] = b + e;
+    }
+}
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mv_bf16_f32_4")]]  kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<bfloat, float>;
 template [[host_name("kernel_mul_mv_bf16_bf16_4")]] kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<bfloat, bfloat>;

@@ -1425,6 +1425,80 @@ static bool ggml_metal_fusion_check_ctrl_tail(
     return true;
 }
 
+// INK-14: the forget|gain mat-vec of one controller (one [rank, 2n] f32 weight, see inkling2.cpp ctrl_gain_forget)
+// folded into the tail: out = (c - tanh(f)*c) + tanh(g)*m with f, g the two halves of the mat-vec
+static const std::vector<ggml_op> ops_ctrl_gf = {
+    GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD
+};
+
+static bool ggml_metal_fusion_check_ctrl_gf(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_ink_fuse_off("ctrl") || ggml_metal_ink_fuse_off("ctrlgf")) {
+        return false;
+    }
+    const ggml_tensor * mm  = nodes[0];
+    const ggml_tensor * tf  = nodes[1];
+    const ggml_tensor * mf  = nodes[2];
+    const ggml_tensor * sub = nodes[3];
+    const ggml_tensor * tg  = nodes[4];
+    const ggml_tensor * mg  = nodes[5];
+    const ggml_tensor * out = nodes[6];
+    if (ggml_get_unary_op(tf) != GGML_UNARY_OP_TANH || ggml_get_unary_op(tg) != GGML_UNARY_OP_TANH) {
+        return false;
+    }
+    if (mf->src[0] != tf || sub->src[1] != mf || mf->src[1] != sub->src[0] || mg->src[0] != tg ||
+        out->src[0] != sub || out->src[1] != mg) {
+        return false;
+    }
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * d = mm->src[1];
+    const ggml_tensor * f = tf->src[0];
+    const ggml_tensor * g = tg->src[0];
+    const ggml_tensor * c = sub->src[0];
+    const ggml_tensor * m = mg->src[1];
+    const int64_t n = out->ne[0];
+    // the mat-vec: f32 weight [rank, 2n] contiguous, rank a multiple of 4 that the f32 _4 mat-vec runs with one simdgroup
+    if (w->type != GGML_TYPE_F32 || d->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
+        !ggml_is_contiguous(d) || w->ne[2] != 1 || w->ne[3] != 1 || d->ne[1] != 1 || d->ne[2] != 1 || d->ne[3] != 1 ||
+        w->ne[1] != 2*n || w->ne[0] < 32 || w->ne[0] % 4 != 0 || std::min<int64_t>(4, (w->ne[0] + 127)/128) != 1) {
+        return false;
+    }
+    // f, g: the first and second half of the mat-vec output
+    if (f->op != GGML_OP_VIEW || g->op != GGML_OP_VIEW || f->view_src != mm || g->view_src != mm ||
+        f->view_offs != 0 || g->view_offs != (size_t) n*sizeof(float) || ggml_nelements(f) != n || ggml_nelements(g) != n) {
+        return false;
+    }
+    const ggml_tensor * ts[] = { c, m, out };
+    for (const ggml_tensor * t : ts) {
+        if (t->type != GGML_TYPE_F32 || ggml_nelements(t) != n || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    // only out leaves the chain (the mat-vec output and its views have no other consumer)
+    int outputs[1] = { node_idxs[idx + 6] };
+    if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], outputs[0], outputs, 1)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL) {
+        // every threadgroup reads all of d: out may not overlap it; c and m only in place
+        if (ggml_metal_fusion_overlap(out, d) || ggml_metal_fusion_overlap(out, w)) {
+            return false;
+        }
+        for (const ggml_tensor * t : { c, m }) {
+            if (ggml_metal_fusion_overlap(out, t) && (t->data != out->data || !ggml_are_same_layout(t, out))) {
+                return false;
+            }
+        }
+    }
+    GGML_UNUSED(fusion);
+    return true;
+}
+
 static const std::vector<ggml_op> ops_situ = {
     GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL
 };
@@ -1751,6 +1825,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_CONV_STATE, ops_conv_state,     {}, true, ggml_metal_fusion_check_conv_state },
     { GGML_METAL_FUSION_CONV_STATE, ops_conv_state_res, {}, true, ggml_metal_fusion_check_conv_state },
     { GGML_METAL_FUSION_CTRL_TAIL,  ops_ctrl_tail,      {}, true, ggml_metal_fusion_check_ctrl_tail },
+    { GGML_METAL_FUSION_CTRL_GF,    ops_ctrl_gf,        {}, true, ggml_metal_fusion_check_ctrl_gf },
     { GGML_METAL_FUSION_SITU,       ops_situ,           {}, true, ggml_metal_fusion_check_situ },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias,        {}, true, ggml_metal_fusion_check_relbias },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias_cast,   {}, true, ggml_metal_fusion_check_relbias },
