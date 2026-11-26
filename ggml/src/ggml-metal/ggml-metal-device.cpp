@@ -1375,8 +1375,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool use_tensor = props_dev->has_tensor && !prec_f32;
 
+    // INK-15 b: NVFP4 experts with half tiles instead of bfloat (GGML_METAL_INK15_EXPH=1)
+    static const bool exph = [] { const char * e = getenv("GGML_METAL_INK15_EXPH"); return e && atoi(e) != 0; }();
+    const bool nvfp4_h = exph && tsrc0 == GGML_TYPE_NVFP4 && tsrc1 == GGML_TYPE_F32 && !prec_f32 && !use_tensor;
+
     const char * infix = use_tensor ? "_tensor" : "";
-    const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
+    const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : (nvfp4_h ? "_h" : ""));
     snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_bci=%d", base, bc_inp);
 
