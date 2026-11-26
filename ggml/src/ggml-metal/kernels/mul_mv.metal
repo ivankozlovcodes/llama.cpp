@@ -1245,6 +1245,53 @@ template [[host_name("kernel_mul_mv_bf16_bf16_short")]] kernel mul_mv_t_t_short_
 template [[host_name("kernel_mul_mv_f32_bf16_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<float,  bfloat>;
 #endif
 
+constant short FC_mul_mv_nr1 [[function_constant(FC_MUL_MV + 6)]];
+
+// INK-13: the short (ne00 < 32) f32 mat-vec with FC_mul_mv_nr1 src1 rows per thread (the rel-bias table product,
+// [16 x 1025] x [16 x 24] per layer). The src0 row stays in cache across the src1 rows and the src1 values are
+// uniform across the simdgroup, so the 32 rows of src0 are read once instead of once per src1 row. Every output
+// keeps the _short kernel's sum (0, then x[i]*y[i] in order of i), so the result is bit-identical.
+kernel void kernel_mul_mv_f32_f32_short_r1(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    const int r0 = tgpig.x*32 + tiisg;
+    const int im = tgpig.z;
+
+    if (r0 >= args.ne01) {
+        return;
+    }
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const uint64_t offset0 = r0*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+
+    device const float * x = (device const float *) (src0 + offset0);
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1;
+
+    for (short j = 0; j < FC_mul_mv_nr1; ++j) {
+        const int r1 = tgpig.y*FC_mul_mv_nr1 + j;
+        if (r1 >= args.ne11) {
+            break;
+        }
+
+        device const float * y = (device const float *) (src1 + r1*args.nb11 + (i12)*args.nb12 + (i13)*args.nb13);
+
+        float res = 0.0f;
+
+        for (int i = 0; i < args.ne00; ++i) {
+            res += x[i] * y[i];
+        }
+
+        dst_f32[(uint64_t)r1*args.ne0 + r0] = res;
+    }
+}
+
 template<int nr0, typename args_t>
 void kernel_mul_mv_q2_K_f32_impl(
         args_t args,
