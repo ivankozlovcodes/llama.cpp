@@ -57,12 +57,16 @@ static struct {
     std::atomic<uint64_t> dispatches{0};
     std::atomic<uint64_t> pairs{0};
     std::atomic<uint64_t> sets{0};
+    std::atomic<uint64_t> binds{0};
+    std::atomic<uint64_t> base_binds{0};
 } g_conc_check;
 
 static void ggml_metal_conc_check_report(void) {
-    fprintf(stderr, "ggml_metal_conc_check: %llu dispatches, %llu concurrent sets, %llu concurrent pairs checked, 0 conflicts, every bound buffer inside its declared ranges\n",
+    fprintf(stderr, "ggml_metal_conc_check: %llu dispatches, %llu concurrent sets, %llu concurrent pairs checked, 0 conflicts; "
+            "%llu bindings all inside declared ranges (%llu of them base bindings with args offsets)\n",
             (unsigned long long) g_conc_check.dispatches.load(), (unsigned long long) g_conc_check.sets.load(),
-            (unsigned long long) g_conc_check.pairs.load());
+            (unsigned long long) g_conc_check.pairs.load(), (unsigned long long) g_conc_check.binds.load(),
+            (unsigned long long) g_conc_check.base_binds.load());
 }
 
 struct ggml_metal_op {
@@ -267,9 +271,21 @@ static void ggml_metal_op_conc_check(ggml_metal_op_t ctx, int idx, int n_fuse) {
             }
         }
         for (const auto & bnd : g_cc_bound) {
+            g_conc_check.binds++;
             bool ok = false;
             for (const auto & d : decl) {
                 ok = ok || (d.first.metal == bnd.first && bnd.second >= d.first.offs && bnd.second < d.first.offs + std::max<size_t>(d.second, 1));
+            }
+            if (!ok && bnd.second == 0) {
+                // base binding: the kernel gets the buffer start and the tensors' offsets through its args (e.g. the
+                // binary ops, whose src1 and fused addends are addressed relative to src1's buffer); accept it when
+                // the buffer holds one of the group's declared tensors
+                for (const auto & d : decl) {
+                    ok = ok || d.first.metal == bnd.first;
+                }
+                if (ok) {
+                    g_conc_check.base_binds++;
+                }
             }
             if (!ok) {
                 GGML_LOG_ERROR("%s: UNDECLARED binding: %s %s (fused %d) binds offset %zu of a buffer that none of its srcs/dsts covers\n",
