@@ -7,6 +7,7 @@
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-context.h"
 #include "ggml-metal-ops.h"
+#include "ggml-metal-common.h"
 #include "ggml-metal-tuning.h"
 
 #include <TargetConditionals.h>
@@ -654,6 +655,31 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
 
     ggml_metal_graph_optimize(ctx, cgraph);
+
+    // INK-12: no memory reuse among the small intermediates of a graph. The allocator otherwise gives a freed tensor's
+    // memory to a later one, and the encoder then has to put a barrier between them (WAR/WAW on the same addresses) even
+    // when the two have no data dependency. Keeping every non-view intermediate up to 1 MiB alive until the graph's last
+    // node (after the reorder) removes those false dependencies; a budget of 64 MiB per graph bounds the extra memory.
+    // GGML_METAL_NOALIAS=0 (or GGML_METAL_INK12=0) turns it off. Kernels and their order are unchanged by this.
+    static const bool noalias = !ggml_metal_ink12_off() && !(getenv("GGML_METAL_NOALIAS") && atoi(getenv("GGML_METAL_NOALIAS")) == 0);
+    if (noalias && cgraph->n_nodes > 1) {
+        constexpr size_t max_tensor = 1u << 20;
+        constexpr size_t budget     = 64u << 20;
+        ggml_tensor * until = cgraph->nodes[cgraph->n_nodes - 1];
+        size_t kept = 0;
+        for (int i = 0; i < cgraph->n_nodes - 1; i++) {
+            ggml_tensor * t = cgraph->nodes[i];
+            if (t->view_src || ggml_is_empty(t) || ggml_op_is_empty(t->op)) {
+                continue;
+            }
+            const size_t sz = ggml_nbytes(t);
+            if (sz > max_tensor || kept + sz > budget) {
+                continue;
+            }
+            params->add_alloc_dep(params->user_data, t, until);
+            kept += sz;
+        }
+    }
 }
 
 // iOS can stop a command buffer that runs for more than a few seconds, so split the graph into shorter ones there

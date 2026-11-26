@@ -372,6 +372,16 @@ struct node_info {
     }
 };
 
+bool ggml_metal_ink12_off(void) {
+    static const bool off = getenv("GGML_METAL_INK12") != nullptr && atoi(getenv("GGML_METAL_INK12")) == 0;
+    return off;
+}
+
+static bool ggml_metal_reorder_safe(void) {
+    static const bool safe = ggml_metal_ink12_off() || getenv("GGML_METAL_REORDER_SAFE") != nullptr;
+    return safe;
+}
+
 static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes) {
     // helper to add node src and dst ranges
     const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
@@ -511,8 +521,8 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             // initialize it with the current node
             h_add(mrs1, node0);
 
-            // that many nodes forward to search for a concurrent node
-            constexpr int N_FORWARD = 64;
+            // that many nodes forward to search for a concurrent node (GGML_METAL_REORDER_FWD=<n> overrides, for testing)
+            static const int N_FORWARD = getenv("GGML_METAL_REORDER_FWD") ? atoi(getenv("GGML_METAL_REORDER_FWD")) : 64;
 
             for (int i1 = i0 + 1; i1 < i0 + N_FORWARD && i1 < n; i1++) {
                 if (used[i1]) {
@@ -521,8 +531,11 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
 
                 const auto & node1 = nodes[i1];
 
-                // disallow reordering of certain ops
-                if (!h_safe(node1.op())) {
+                // INK-12: the search no longer stops at ops outside h_safe. Every node's reads and writes (all srcs and dsts
+                // of its fused group) are checked against both sets below, so any op can move past any op it does not
+                // conflict with. The old stop (GGML_METAL_REORDER_SAFE=1, or GGML_METAL_INK12=0) blocked 134 CONCAT and
+                // 48 PAD per Inkling token from ever moving, which kept ~450 barriers that the dependencies do not need.
+                if (ggml_metal_reorder_safe() && !h_safe(node1.op())) {
                     break;
                 }
 

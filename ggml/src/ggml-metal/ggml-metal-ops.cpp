@@ -1,5 +1,10 @@
 #include "ggml-metal-ops.h"
 
+#include <atomic>
+#include <mutex>
+#include <vector>
+#include <algorithm>
+
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -29,6 +34,35 @@ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
     ggml_metal_buffer_t ctx = (ggml_metal_buffer_t) buffer->context;
 
     return ggml_metal_buffer_get_id(ctx, t);
+}
+
+// INK-12 debug checker (GGML_METAL_CONC_CHECK=1): for every dispatch, the exact memory each node of its fused group reads
+// (srcs not produced inside the group) and writes (dsts; a non-view dst with its full allocation, i.e. any scratch the
+// kernel keeps after the tensor), derived from the tensors independently of the encoder's own range bookkeeping, and
+// compared with every other dispatch of the same concurrent set (since the last barrier). Any write overlapping another
+// dispatch's read or write aborts with both nodes named.
+struct ggml_metal_cc_range {
+    uint64_t pb, p0, p1;
+    bool     w;
+    int      disp;
+    const ggml_tensor * node;
+};
+
+static bool ggml_metal_conc_check_on(void) {
+    static const bool on = getenv("GGML_METAL_CONC_CHECK") != nullptr;
+    return on;
+}
+
+static struct {
+    std::atomic<uint64_t> dispatches{0};
+    std::atomic<uint64_t> pairs{0};
+    std::atomic<uint64_t> sets{0};
+} g_conc_check;
+
+static void ggml_metal_conc_check_report(void) {
+    fprintf(stderr, "ggml_metal_conc_check: %llu dispatches, %llu concurrent sets, %llu concurrent pairs checked, 0 conflicts\n",
+            (unsigned long long) g_conc_check.dispatches.load(), (unsigned long long) g_conc_check.sets.load(),
+            (unsigned long long) g_conc_check.pairs.load());
 }
 
 struct ggml_metal_op {
@@ -106,6 +140,10 @@ struct ggml_metal_op {
     ggml_metal_encoder_t enc;
     ggml_mem_ranges_t    mem_ranges;
 
+    // INK-12 checker state: ranges of the current concurrent set, and the dispatch counter
+    std::vector<ggml_metal_cc_range> cc;
+    int cc_disp = 0;
+
     // shared fusion debugging context
     ggml_metal_fusion_info * finfo;
 
@@ -165,6 +203,11 @@ static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
 
     ggml_mem_ranges_reset(ctx->mem_ranges);
 
+    if (!ctx->cc.empty()) {
+        g_conc_check.sets++;
+        ctx->cc.clear();
+    }
+
     return true;
 }
 
@@ -182,6 +225,60 @@ static bool ggml_metal_op_concurrency_add(ggml_metal_op_t ctx, const ggml_tensor
     }
 
     return ggml_mem_ranges_add(ctx->mem_ranges, node);
+}
+
+static ggml_metal_cc_range ggml_metal_cc_range_of(const ggml_tensor * t, bool w, int disp, const ggml_tensor * node) {
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    size_t sz = ggml_nbytes(t);
+    if (w && !t->view_src && t->buffer) {
+        sz = std::max(sz, ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(t->buffer), t));
+    }
+    return { (uint64_t) base->buffer, (uint64_t) t->data, (uint64_t) t->data + sz, w, disp, node };
+}
+
+static void ggml_metal_op_conc_check(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    static std::once_flag once;
+    std::call_once(once, [] { atexit(ggml_metal_conc_check_report); });
+
+    const int disp = ctx->cc_disp++;
+    std::vector<ggml_metal_cc_range> mine;
+    for (int k = 0; k < n_fuse; ++k) {
+        const ggml_tensor * t = ctx->node(idx + k);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * s = t->src[j];
+            if (!s || !s->data) {
+                continue;
+            }
+            bool inner = false;
+            for (int q = 0; q < k; ++q) {
+                inner = inner || s == ctx->node(idx + q);
+            }
+            if (!inner) {
+                mine.push_back(ggml_metal_cc_range_of(s, false, disp, t));
+            }
+        }
+        mine.push_back(ggml_metal_cc_range_of(t, true, disp, t));
+    }
+    for (const auto & a : mine) {
+        for (const auto & b : ctx->cc) {
+            if (a.pb != b.pb || !(a.w || b.w) || a.p1 <= b.p0 || b.p1 <= a.p0) {
+                continue;
+            }
+            GGML_LOG_ERROR("%s: CONFLICT in a concurrent set: %s %s (%s [%llu, %llu)) vs earlier %s %s (%s [%llu, %llu))\n", __func__,
+                ggml_op_desc(a.node), a.node->name, a.w ? "writes" : "reads", (unsigned long long) a.p0, (unsigned long long) a.p1,
+                ggml_op_desc(b.node), b.node->name, b.w ? "writes" : "reads", (unsigned long long) b.p0, (unsigned long long) b.p1);
+            GGML_ABORT("GGML_METAL_CONC_CHECK: concurrent dispatches overlap");
+        }
+    }
+    int prev = -1;
+    for (const auto & b : ctx->cc) {
+        if (b.disp != prev) {
+            g_conc_check.pairs++;
+            prev = b.disp;
+        }
+    }
+    g_conc_check.dispatches++;
+    ctx->cc.insert(ctx->cc.end(), mine.begin(), mine.end());
 }
 
 static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
@@ -236,8 +333,12 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             int n_fuse = 1;
             const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
             if (fusion) {
-                // fused kernels write to the last node of the group, not necessarily to the first node's dst
-                is_concurrent = ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + n_fuse - 1));
+                // fused kernels write to the last node of the group, not necessarily to the first node's dst, and some
+                // also write intermediate nodes (e.g. the conv-state cache copy): check every node of the group (INK-12,
+                // the reorder can now place any op next to a fused group)
+                for (int k = 1; k < n_fuse && is_concurrent; ++k) {
+                    is_concurrent = ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + k));
+                }
             }
         }
 
@@ -532,6 +633,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         if (n_fuse > 1) {
             GGML_LOG_DEBUG("%s:               fuse %d ops\n", __func__, n_fuse);
         }
+    }
+
+    if (ggml_metal_conc_check_on() && ctx->mem_ranges) {
+        ggml_metal_op_conc_check(ctx, idx, n_fuse);
     }
 
     // update the mem ranges in the encoding context
