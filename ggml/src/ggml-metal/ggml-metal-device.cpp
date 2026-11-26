@@ -1106,7 +1106,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                         nr0 = 32*nsg;
                         nr1 = 32;
                         smem = (size_t) (nr1 + nr0)*ne00*sizeof(float);
-                        suffix = "_short_c";
+                        suffix = ne00 == 16 ? "_short_c16" : "_short_c";
                     }
                 } else {
                     nsg = std::min(4, (ne00 + 127) / 128);

@@ -1287,7 +1287,9 @@ kernel void kernel_mul_mv_f32_f32_short_t(
 // threadgroup memory; the lanes run over 32*nsg src0 rows and each thread loops over the staged rows, so the stores of a
 // simdgroup are 32 consecutive floats (kernel_mul_mv_f32_f32_short_t stores 32 floats ne0 apart). Every output keeps
 // the sum of the _short kernels (0, then x[i]*y[i] in order of i), so the result is bit-identical.
-kernel void kernel_mul_mv_f32_f32_short_c(
+// K > 0: ne00 == K at compile time, the src0 row held in registers (the table products have K = 16)
+template<short K>
+kernel void kernel_mul_mv_f32_f32_short_c_impl(
         constant ggml_metal_kargs_mul_mv & args,
         device const char * src0,
         device const char * src1,
@@ -1335,6 +1337,25 @@ kernel void kernel_mul_mv_f32_f32_short_c(
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1;
 
+    if (K > 0) {
+        float xr[K > 0 ? K : 1];
+        FOR_UNROLL (short i = 0; i < K; ++i) {
+            xr[i] = xs[i*nth + tid];
+        }
+        for (int j = 0; j < n1; ++j) {
+            threadgroup const float * y = ys + j*K;
+
+            float res = 0.0f;
+
+            FOR_UNROLL (short i = 0; i < K; ++i) {
+                res += xr[i] * y[i];
+            }
+
+            dst_f32[(uint64_t)(r1b + j)*args.ne0 + r0] = res;
+        }
+        return;
+    }
+
     for (int j = 0; j < n1; ++j) {
         threadgroup const float * y = ys + j*args.ne00;
 
@@ -1347,6 +1368,11 @@ kernel void kernel_mul_mv_f32_f32_short_c(
         dst_f32[(uint64_t)(r1b + j)*args.ne0 + r0] = res;
     }
 }
+
+typedef decltype(kernel_mul_mv_f32_f32_short_c_impl<0>) mul_mv_short_c_t;
+
+template [[host_name("kernel_mul_mv_f32_f32_short_c")]]   kernel mul_mv_short_c_t kernel_mul_mv_f32_f32_short_c_impl<0>;
+template [[host_name("kernel_mul_mv_f32_f32_short_c16")]] kernel mul_mv_short_c_t kernel_mul_mv_f32_f32_short_c_impl<16>;
 
 template<int nr0, typename args_t>
 void kernel_mul_mv_q2_K_f32_impl(
