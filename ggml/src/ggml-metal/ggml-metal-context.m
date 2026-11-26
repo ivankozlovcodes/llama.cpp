@@ -108,8 +108,10 @@ struct ggml_metal {
     int64_t  pre_t_us;   // CPU time of the pending pre-encode
 
     uint64_t graph_gen;  // bumped by graph_optimize, i.e. every time the scheduler (re)allocates a graph
+    const struct ggml_cgraph * opt_gf; // the graph graph_optimize saw last: only scheduler graphs are pre-encoded
+    int      pre_n_nodes;
     const struct ggml_cgraph * last_gf;
-    uint64_t last_fp;
+    int      last_n_nodes;
     uint64_t last_ggen;
 
     // stats, printed on free
@@ -715,33 +717,21 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
-        // pre-encode (INK-10): commit the buffers encoded at the end of the previous call if this is the same graph
+        // pre-encode (INK-10): commit the buffers encoded at the end of the previous call if this is the same graph.
+        // only graphs that came through the scheduler (graph_optimize saw them): the scheduler calls graph_optimize on
+        // every (re)allocation, so an unchanged graph_gen means the graph was reused as is. the check before commit is
+        // O(1); the full fingerprint (~0.5 ms at 10.9k nodes) is computed after the commit as a safety net
         const bool pre_allowed = ctx->pre_mode > 0 && !use_capture && !ctx->capture_started && ctx->debug_graph == 0 &&
-                !ggml_metal_fusion_info_stats(ctx->finfo) && (ctx->abort_callback == NULL || n_cb < 2);
-        const int64_t t_fp0 = ctx->pre_mode >= 3 ? ggml_time_us() : 0;
-        const uint64_t fp = pre_allowed ? ggml_metal_graph_fp(gf) : 0;
-        if (ctx->pre_mode >= 3 && pre_allowed) {
-            static int64_t n_fp = 0, t_fp = 0;
-            t_fp += ggml_time_us() - t_fp0;
-            if (++n_fp % 100 == 0) {
-                GGML_LOG_INFO("%s: pre-encode fingerprint: %d nodes, mean %.1f us over %lld calls\n", __func__, gf->n_nodes, (double) t_fp/n_fp, (long long) n_fp);
-            }
-        }
+                gf == ctx->opt_gf && !ggml_metal_fusion_info_stats(ctx->finfo) && (ctx->abort_callback == NULL || n_cb < 2);
 
         bool hit = false;
         if (ctx->pre_valid) {
             // generations are checked here, before anything is enqueued: if any Metal buffer was allocated or freed
             // since the pre-encode (the free bumps the generation before its MTLBuffers are released), drop
-            hit = pre_allowed && gf == ctx->pre_gf && fp == ctx->pre_fp && n_cb == ctx->pre_n_cb &&
+            hit = pre_allowed && gf == ctx->pre_gf && gf->n_nodes == ctx->pre_n_nodes && n_cb == ctx->pre_n_cb &&
                   ggml_metal_buffer_gen() == ctx->pre_bgen && ctx->graph_gen == ctx->pre_ggen;
-            if (hit && ctx->pre_check) {
-                const uint64_t fpd = ggml_metal_graph_fp_deep(gf);
-                if (fpd != ctx->pre_fp_deep) {
-                    GGML_ABORT("%s: pre-encode check: fast fingerprint matched but the deep one did not\n", __func__);
-                }
-            }
             if (!hit) {
-                ggml_metal_pre_drop(ctx, !pre_allowed ? "not allowed" : gf != ctx->pre_gf || fp != ctx->pre_fp ? "graph" :
+                ggml_metal_pre_drop(ctx, !pre_allowed ? "not allowed" : gf != ctx->pre_gf || gf->n_nodes != ctx->pre_n_nodes ? "graph" :
                         n_cb != ctx->pre_n_cb ? "n_cb" : ctx->graph_gen != ctx->pre_ggen ? "realloc" : "buffer gen");
             }
         }
@@ -763,6 +753,22 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             for (int i = 0; i < n_cb; ++i) {
                 [ctx->cmd_bufs[i].obj commit];
                 ctx->cmd_buf_last = ctx->cmd_bufs[i].obj;
+            }
+
+            // safety net, off the critical path: the graph must be exactly the one that was pre-encoded
+            const int64_t t_fp0 = ggml_time_us();
+            if (ggml_metal_graph_fp(gf) != ctx->pre_fp) {
+                GGML_ABORT("%s: pre-encode: the graph changed without a reallocation (fast fingerprint)\n", __func__);
+            }
+            if (ctx->pre_check && ggml_metal_graph_fp_deep(gf) != ctx->pre_fp_deep) {
+                GGML_ABORT("%s: pre-encode check: the graph changed without a reallocation (deep fingerprint)\n", __func__);
+            }
+            if (ctx->pre_mode >= 3) {
+                static int64_t n_fp = 0, t_fp = 0;
+                t_fp += ggml_time_us() - t_fp0;
+                if (++n_fp % 100 == 0) {
+                    GGML_LOG_INFO("%s: pre-encode fingerprint (after commit): %d nodes, mean %.1f us over %lld calls\n", __func__, gf->n_nodes, (double) t_fp/n_fp, (long long) n_fp);
+                }
             }
         } else {
 
@@ -813,7 +819,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // pre-encode the next call: after a hit, or when this graph is the same as the previous call's (a reuse streak).
         // encoded sequentially on this thread while the GPU runs this graph: no encode runs concurrently with another
         // and nothing else touches ctx meanwhile (set/get_tensor_async run on the caller's thread, after we return)
-        if (pre_allowed && (hit || (gf == ctx->last_gf && fp == ctx->last_fp && ctx->graph_gen == ctx->last_ggen))) {
+        if (pre_allowed && (hit || (gf == ctx->last_gf && gf->n_nodes == ctx->last_n_nodes && ctx->graph_gen == ctx->last_ggen))) {
             const int64_t t0 = ggml_time_us();
             for (int i = 0; i <= n_cb; ++i) {
                 id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
@@ -832,7 +838,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             ctx->pre_valid   = true;
             ctx->pre_gf      = gf;
             ctx->pre_n_cb    = n_cb;
-            ctx->pre_fp      = fp;
+            ctx->pre_fp      = ggml_metal_graph_fp(gf);
+            ctx->pre_n_nodes = gf->n_nodes;
             ctx->pre_fp_deep = ctx->pre_check ? ggml_metal_graph_fp_deep(gf) : 0;
             ctx->pre_bgen    = ggml_metal_buffer_gen();
             ctx->pre_ggen    = ctx->graph_gen;
@@ -841,8 +848,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             ctx->t_pre_enc_us += ctx->pre_t_us;
         }
         ctx->last_gf   = pre_allowed ? gf : NULL;
-        ctx->last_fp   = fp;
         ctx->last_ggen = ctx->graph_gen;
+        ctx->last_n_nodes = gf->n_nodes;
 
         // for debugging: block until graph is computed
         //[ctx->cmd_buf_last waitUntilCompleted];
@@ -922,6 +929,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     // called by the scheduler on every graph (re)allocation: buffers encoded for an earlier allocation are stale
     ctx->graph_gen++;
+    ctx->opt_gf = gf;
     ggml_metal_pre_drop(ctx, "realloc");
 
     //const int64_t t_start = ggml_time_us();
