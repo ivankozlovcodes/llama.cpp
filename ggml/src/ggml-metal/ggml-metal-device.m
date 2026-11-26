@@ -78,7 +78,11 @@ void ggml_metal_cv_set_bool(ggml_metal_cv_t cv, bool value, int32_t idx) {
 
 struct ggml_metal_pipeline {
     id<MTLComputePipelineState> obj;
+    char name[160]; // INK-14 profiler: compiled pipeline name
 };
+
+// INK-14 profiler: name of the pipeline set last (read by the per-op profiler)
+const char * ggml_metal_prof_last_pipeline = NULL;
 
 ggml_metal_pipeline_t ggml_metal_pipeline_init(void) {
     ggml_metal_pipeline_t res = calloc(1, sizeof(struct ggml_metal_pipeline));
@@ -817,6 +821,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
         res.pipeline = ggml_metal_pipeline_init();
         res.pipeline->obj = obj;
+        snprintf(res.pipeline->name, sizeof(res.pipeline->name), "%s", name);
 
         ggml_metal_pipelines_add(lib->pipelines, name, res.pipeline);
     }
@@ -871,6 +876,7 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
     }
 
     [encoder->obj setComputePipelineState:pipeline.pipeline->obj];
+    ggml_metal_prof_last_pipeline = pipeline.pipeline->name;
 }
 
 void ggml_metal_encoder_set_bytes(ggml_metal_encoder_t encoder, void * data, size_t size, int idx) {

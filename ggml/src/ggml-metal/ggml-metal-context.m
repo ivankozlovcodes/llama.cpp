@@ -29,10 +29,10 @@ struct ggml_metal_command_buffer {
 };
 
 // profiling (GGML_METAL_PROF=<file>, GGML_METAL_PROF_OPS=1): one JSON line per graph
-#define GGML_METAL_PROF_MAX_KEYS 512
+#define GGML_METAL_PROF_MAX_KEYS 2048
 
 struct ggml_metal_prof_ent {
-    char   key[96];
+    char   key[224];
     int    n;
     double us;
     double b_lo; // weight bytes read, lower bound (MUL_MAT_ID: the used experts of one token)
@@ -1156,6 +1156,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
                 int    res = 0;
                 double us  = 0.0;
+                ggml_metal_prof_last_pipeline = NULL;
                 @autoreleasepool {
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
                     ggml_metal_op_begin_encoder(ctx_op, cb);
@@ -1170,7 +1171,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
                 }
 
                 const struct ggml_tensor * nl = ggml_metal_op_node(ctx_op, idx + res - 1);
-                char key[96];
+                char key[224];
                 double b_lo = 0.0, b_hi = 0.0;
                 if (res == 1) {
                     int k = snprintf(key, sizeof(key), "%s", ggml_op_desc(n0));
@@ -1191,6 +1192,18 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
                     }
                 } else {
                     snprintf(key, sizeof(key), "F%d %s..%s", res, ggml_op_desc(n0), ggml_op_desc(nl));
+                }
+                // INK-14: shape of a MUL_MAT / MUL_MAT_ID and the kernel that ran last in the group
+                {
+                    const size_t k = strlen(key);
+                    if (n0->op == GGML_OP_MUL_MAT || n0->op == GGML_OP_MUL_MAT_ID) {
+                        snprintf(key + k, sizeof(key) - k, " [%lld,%lld]x[%lld,%lld,%lld]", (long long) n0->src[0]->ne[0], (long long) n0->src[0]->ne[1],
+                                (long long) n0->src[1]->ne[1], (long long) n0->src[1]->ne[2], (long long) n0->src[1]->ne[3]);
+                    } else if (res == 1) {
+                        snprintf(key + k, sizeof(key) - k, " [%lld,%lld,%lld]", (long long) n0->ne[0], (long long) n0->ne[1], (long long) n0->ne[2]);
+                    }
+                    const size_t k2 = strlen(key);
+                    snprintf(key + k2, sizeof(key) - k2, " | %s", ggml_metal_prof_last_pipeline ? ggml_metal_prof_last_pipeline : "-");
                 }
 
                 int e = 0;
