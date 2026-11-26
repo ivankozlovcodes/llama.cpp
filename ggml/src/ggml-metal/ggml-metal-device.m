@@ -2287,7 +2287,15 @@ static void * ggml_metal_host_malloc(size_t n) {
     return data;
 }
 
+static atomic_uint_fast64_t g_ggml_metal_buffer_gen = 0;
+
+uint64_t ggml_metal_buffer_gen(void) {
+    return atomic_load(&g_ggml_metal_buffer_gen);
+}
+
 ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size, bool shared) {
+    atomic_fetch_add(&g_ggml_metal_buffer_gen, 1);
+
     ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
 
     res->dev = dev;
@@ -2358,6 +2366,8 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 }
 
 ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, size_t size, size_t max_tensor_size) {
+    atomic_fetch_add(&g_ggml_metal_buffer_gen, 1);
+
     ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
 
     res->dev = dev;
@@ -2453,6 +2463,9 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 }
 
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
+    // before any MTLBuffer is released: a pre-encoded command buffer that binds one is never committed after this
+    atomic_fetch_add(&g_ggml_metal_buffer_gen, 1);
+
     @autoreleasepool {
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
 

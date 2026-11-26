@@ -82,7 +82,126 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
+
+    // the command buffers encode_async encodes into, and whether it commits them: cmd_bufs and true for the
+    // live graph, pre_bufs and false while pre-encoding the next one
+    struct ggml_metal_command_buffer * enc_bufs;
+    bool enc_commit;
+
+    // pre-encode (INK-10, GGML_METAL_PREENCODE=1, 2 also logs every drop): after a graph is committed and it is the
+    // same graph as the previous call, encode it once more into pre_bufs (not enqueued, so nothing on the queue
+    // waits for them); the next graph_compute commits them if its fingerprint, n_cb and both generations match,
+    // otherwise they are released uncommitted. encoding reads only graph metadata (shapes, strides, op params,
+    // data pointers), never tensor values, so per-token inputs written after the pre-encode are seen by the GPU.
+    // GGML_METAL_PREENCODE_CHECK=1 also keeps a deep fingerprint (all node, src and leaf metadata) and aborts if the
+    // fast one matched while the deep one did not
+    int  pre_mode;
+    bool pre_check;
+    bool pre_valid;
+    struct ggml_metal_command_buffer pre_bufs[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
+    const struct ggml_cgraph * pre_gf;
+    int      pre_n_cb;
+    uint64_t pre_fp;
+    uint64_t pre_fp_deep;
+    uint64_t pre_bgen;   // ggml_metal_buffer_gen() at pre-encode
+    uint64_t pre_ggen;   // graph_gen at pre-encode
+    int64_t  pre_t_us;   // CPU time of the pending pre-encode
+
+    uint64_t graph_gen;  // bumped by graph_optimize, i.e. every time the scheduler (re)allocates a graph
+    const struct ggml_cgraph * last_gf;
+    uint64_t last_fp;
+    uint64_t last_ggen;
+
+    // stats, printed on free
+    int64_t n_pre_enc;
+    int64_t n_pre_hit;
+    int64_t n_pre_drop;
+    int64_t t_pre_enc_us;
+    int64_t t_pre_drop_us;
 };
+
+static void ggml_metal_pre_drop(ggml_metal_t ctx, const char * why) {
+    if (!ctx->pre_valid) {
+        return;
+    }
+    // never enqueued or committed: releasing them is all that's needed, the GPU never sees them
+    for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+        if (ctx->pre_bufs[i].obj) {
+            [ctx->pre_bufs[i].obj release];
+            ctx->pre_bufs[i].obj = nil;
+        }
+    }
+    ctx->pre_valid = false;
+    ctx->n_pre_drop++;
+    ctx->t_pre_drop_us += ctx->pre_t_us;
+    if (ctx->pre_mode >= 2) {
+        GGML_LOG_INFO("%s: pre-encode dropped (%s), %.2f ms wasted, totals: enc %lld hit %lld drop %lld\n", __func__, why,
+                ctx->pre_t_us/1000.0, (long long) ctx->n_pre_enc, (long long) ctx->n_pre_hit, (long long) ctx->n_pre_drop);
+    }
+}
+
+static inline uint64_t ggml_metal_fp_mix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+// fast fingerprint: graph and node identity, op, data pointers, shapes, strides, op params, src identity and data
+static uint64_t ggml_metal_graph_fp(const struct ggml_cgraph * gf) {
+    uint64_t h = ggml_metal_fp_mix(0xcbf29ce484222325ULL, (uint64_t) (uintptr_t) gf);
+    h = ggml_metal_fp_mix(h, (uint64_t) gf->n_nodes);
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        h = ggml_metal_fp_mix(h, (uint64_t) (uintptr_t) t);
+        h = ggml_metal_fp_mix(h, (uint64_t) (uintptr_t) t->data);
+        h = ggml_metal_fp_mix(h, (uint64_t) t->op | ((uint64_t) t->type << 16));
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            h = ggml_metal_fp_mix(h, (uint64_t) t->ne[d] ^ ((uint64_t) t->nb[d] << 32));
+        }
+        const uint64_t * pp = (const uint64_t *) t->op_params;
+        for (size_t k = 0; k < GGML_MAX_OP_PARAMS/sizeof(uint64_t); ++k) {
+            h = ggml_metal_fp_mix(h, pp[k]);
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const struct ggml_tensor * s = t->src[j];
+            if (s) {
+                h = ggml_metal_fp_mix(h, (uint64_t) (uintptr_t) s ^ ((uint64_t) j << 58));
+                h = ggml_metal_fp_mix(h, (uint64_t) (uintptr_t) s->data);
+            }
+        }
+    }
+    return h;
+}
+
+// deep fingerprint (check mode): also every src's type/shape/strides/view and every leaf
+static uint64_t ggml_metal_graph_fp_deep(const struct ggml_cgraph * gf) {
+    uint64_t h = ggml_metal_graph_fp(gf);
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        h = ggml_metal_fp_mix(h, (uint64_t) t->flags);
+        h = ggml_metal_fp_mix(h, (uint64_t) (uintptr_t) t->view_src ^ (uint64_t) t->view_offs);
+        h = ggml_metal_fp_mix(h, (uint64_t) (uintptr_t) t->buffer);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const struct ggml_tensor * s = t->src[j];
+            if (!s) {
+                continue;
+            }
+            h = ggml_metal_fp_mix(h, (uint64_t) s->type ^ ((uint64_t) (uintptr_t) s->buffer << 8));
+            for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                h = ggml_metal_fp_mix(h, (uint64_t) s->ne[d] ^ ((uint64_t) s->nb[d] << 32));
+            }
+            h = ggml_metal_fp_mix(h, (uint64_t) (uintptr_t) s->view_src ^ (uint64_t) s->view_offs);
+        }
+    }
+    h = ggml_metal_fp_mix(h, (uint64_t) gf->n_leafs);
+    for (int i = 0; i < gf->n_leafs; ++i) {
+        const struct ggml_tensor * t = gf->leafs[i];
+        h = ggml_metal_fp_mix(h, (uint64_t) (uintptr_t) t ^ (uint64_t) (uintptr_t) t->data);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            h = ggml_metal_fp_mix(h, (uint64_t) t->ne[d] ^ ((uint64_t) t->nb[d] << 32));
+        }
+    }
+    return h;
+}
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     GGML_LOG_INFO("%s: allocating\n", __func__);
@@ -186,6 +305,17 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->cmd_buf_last = nil;
 
+        res->enc_bufs   = res->cmd_bufs;
+        res->enc_commit = true;
+
+        {
+            const char * val = getenv("GGML_METAL_PREENCODE");
+            res->pre_mode  = val ? atoi(val) : 0;
+            const char * chk = getenv("GGML_METAL_PREENCODE_CHECK");
+            res->pre_check = chk && atoi(chk) != 0;
+        }
+        GGML_LOG_INFO("%s: use pre-encode     = %s%s\n", __func__, res->pre_mode ? "true" : "false", res->pre_check ? " (check)" : "");
+
         res->pipelines_ext = ggml_metal_pipelines_init();
 
         return res;
@@ -194,6 +324,13 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
+
+    if (ctx->pre_mode) {
+        ggml_metal_pre_drop(ctx, "free");
+        GGML_LOG_INFO("%s: pre-encode: %lld encoded, %lld committed, %lld dropped; CPU %.1f ms encoding, %.1f ms of it dropped\n", __func__,
+                (long long) ctx->n_pre_enc, (long long) ctx->n_pre_hit, (long long) ctx->n_pre_drop,
+                ctx->t_pre_enc_us/1000.0, ctx->t_pre_drop_us/1000.0);
+    }
 
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
@@ -474,6 +611,7 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
+        ggml_metal_pre_drop(ctx, "error");
         return GGML_STATUS_FAILED;
     }
 
@@ -577,48 +715,126 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
-        // the main thread commits the first few commands immediately
-        // cmd_buf[n_cb]
-        {
-            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
-            [cmd_buf retain];
+        // pre-encode (INK-10): commit the buffers encoded at the end of the previous call if this is the same graph
+        const bool pre_allowed = ctx->pre_mode > 0 && !use_capture && !ctx->capture_started && ctx->debug_graph == 0 &&
+                !ggml_metal_fusion_info_stats(ctx->finfo) && (ctx->abort_callback == NULL || n_cb < 2);
+        const uint64_t fp = pre_allowed ? ggml_metal_graph_fp(gf) : 0;
 
-            if (ctx->cmd_bufs[n_cb].obj) {
-                [ctx->cmd_bufs[n_cb].obj release];
+        bool hit = false;
+        if (ctx->pre_valid) {
+            // generations are checked here, before anything is enqueued: if any Metal buffer was allocated or freed
+            // since the pre-encode (the free bumps the generation before its MTLBuffers are released), drop
+            hit = pre_allowed && gf == ctx->pre_gf && fp == ctx->pre_fp && n_cb == ctx->pre_n_cb &&
+                  ggml_metal_buffer_gen() == ctx->pre_bgen && ctx->graph_gen == ctx->pre_ggen;
+            if (hit && ctx->pre_check) {
+                const uint64_t fpd = ggml_metal_graph_fp_deep(gf);
+                if (fpd != ctx->pre_fp_deep) {
+                    GGML_ABORT("%s: pre-encode check: fast fingerprint matched but the deep one did not\n", __func__);
+                }
             }
-            ctx->cmd_bufs[n_cb].obj = cmd_buf;
-
-            [cmd_buf enqueue];
-
-            ctx->encode_async(n_cb);
+            if (!hit) {
+                ggml_metal_pre_drop(ctx, !pre_allowed ? "not allowed" : gf != ctx->pre_gf || fp != ctx->pre_fp ? "graph" :
+                        n_cb != ctx->pre_n_cb ? "n_cb" : ctx->graph_gen != ctx->pre_ggen ? "realloc" : "buffer gen");
+            }
         }
 
-        // remember the command buffer for the next iteration
-        ctx->cmd_buf_last = ctx->cmd_bufs[n_cb].obj;
-
-        // prepare the rest of the command buffers asynchronously (optional)
-        // cmd_buf[0.. n_cb)
-        for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
-            [cmd_buf retain];
-
-            if (ctx->cmd_bufs[cb_idx].obj) {
-                [ctx->cmd_bufs[cb_idx].obj release];
+        if (hit) {
+            for (int i = 0; i <= n_cb; ++i) {
+                if (ctx->cmd_bufs[i].obj) {
+                    [ctx->cmd_bufs[i].obj release];
+                }
+                ctx->cmd_bufs[i].obj = ctx->pre_bufs[i].obj;
+                ctx->pre_bufs[i].obj = nil;
             }
-            ctx->cmd_bufs[cb_idx].obj = cmd_buf;
+            ctx->pre_valid = false;
+            ctx->n_pre_hit++;
 
-            // always enqueue the first two command buffers
-            // enqueue all of the command buffers if we don't need to abort
-            if (cb_idx < 2 || ctx->abort_callback == NULL) {
+            // same order as the normal path: the main thread's buffer first, then the extra ones
+            [ctx->cmd_bufs[n_cb].obj commit];
+            ctx->cmd_buf_last = ctx->cmd_bufs[n_cb].obj;
+            for (int i = 0; i < n_cb; ++i) {
+                [ctx->cmd_bufs[i].obj commit];
+                ctx->cmd_buf_last = ctx->cmd_bufs[i].obj;
+            }
+        } else {
+
+            // the main thread commits the first few commands immediately
+            // cmd_buf[n_cb]
+            {
+                id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                [cmd_buf retain];
+
+                if (ctx->cmd_bufs[n_cb].obj) {
+                    [ctx->cmd_bufs[n_cb].obj release];
+                }
+                ctx->cmd_bufs[n_cb].obj = cmd_buf;
+
                 [cmd_buf enqueue];
 
-                // update the pointer to the last queued command buffer
-                // this is needed to implement synchronize()
-                ctx->cmd_buf_last = cmd_buf;
+                ctx->encode_async(n_cb);
             }
+
+            // remember the command buffer for the next iteration
+            ctx->cmd_buf_last = ctx->cmd_bufs[n_cb].obj;
+
+            // prepare the rest of the command buffers asynchronously (optional)
+            // cmd_buf[0.. n_cb)
+            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+                id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                [cmd_buf retain];
+
+                if (ctx->cmd_bufs[cb_idx].obj) {
+                    [ctx->cmd_bufs[cb_idx].obj release];
+                }
+                ctx->cmd_bufs[cb_idx].obj = cmd_buf;
+
+                // always enqueue the first two command buffers
+                // enqueue all of the command buffers if we don't need to abort
+                if (cb_idx < 2 || ctx->abort_callback == NULL) {
+                    [cmd_buf enqueue];
+
+                    // update the pointer to the last queued command buffer
+                    // this is needed to implement synchronize()
+                    ctx->cmd_buf_last = cmd_buf;
+                }
+            }
+
+            dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
         }
 
-        dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+        // pre-encode the next call: after a hit, or when this graph is the same as the previous call's (a reuse streak).
+        // encoded sequentially on this thread while the GPU runs this graph: no encode runs concurrently with another
+        // and nothing else touches ctx meanwhile (set/get_tensor_async run on the caller's thread, after we return)
+        if (pre_allowed && (hit || (gf == ctx->last_gf && fp == ctx->last_fp && ctx->graph_gen == ctx->last_ggen))) {
+            const int64_t t0 = ggml_time_us();
+            for (int i = 0; i <= n_cb; ++i) {
+                id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                [cmd_buf retain];
+                ctx->pre_bufs[i].obj = cmd_buf;
+            }
+            ctx->enc_bufs   = ctx->pre_bufs;
+            ctx->enc_commit = false;
+            ctx->encode_async(n_cb);
+            for (int i = 0; i < n_cb; ++i) {
+                ctx->encode_async(i);
+            }
+            ctx->enc_bufs   = ctx->cmd_bufs;
+            ctx->enc_commit = true;
+
+            ctx->pre_valid   = true;
+            ctx->pre_gf      = gf;
+            ctx->pre_n_cb    = n_cb;
+            ctx->pre_fp      = fp;
+            ctx->pre_fp_deep = ctx->pre_check ? ggml_metal_graph_fp_deep(gf) : 0;
+            ctx->pre_bgen    = ggml_metal_buffer_gen();
+            ctx->pre_ggen    = ctx->graph_gen;
+            ctx->pre_t_us    = ggml_time_us() - t0;
+            ctx->n_pre_enc++;
+            ctx->t_pre_enc_us += ctx->pre_t_us;
+        }
+        ctx->last_gf   = pre_allowed ? gf : NULL;
+        ctx->last_fp   = fp;
+        ctx->last_ggen = ctx->graph_gen;
 
         // for debugging: block until graph is computed
         //[ctx->cmd_buf_last waitUntilCompleted];
@@ -696,6 +912,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 }
 
 void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    // called by the scheduler on every graph (re)allocation: buffers encoded for an earlier allocation are stale
+    ctx->graph_gen++;
+    ggml_metal_pre_drop(ctx, "realloc");
+
     //const int64_t t_start = ggml_time_us();
 
     if (ctx->use_graph_optimize) {
@@ -742,6 +962,8 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx) {
 }
 
 void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
+    ggml_metal_pre_drop(ctx, "set_n_cb");
+
     // GGML_METAL_N_CB=<n> overrides the number of extra command buffers the caller asks for
     {
         const char * env = getenv("GGML_METAL_N_CB");
@@ -780,7 +1002,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             idx_end   = ctx->cb_start[cb_idx + 1];
         }
 
-        id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
+        id<MTLCommandBuffer> cmd_buf = ctx->enc_bufs[cb_idx].obj;
 
         ggml_metal_op_t ctx_op = ggml_metal_op_init(
             ctx->dev,
@@ -804,13 +1026,15 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         ggml_metal_op_free(ctx_op);
 
-        if (cb_idx < 2 || ctx->abort_callback == NULL) {
+        if (ctx->enc_commit && (cb_idx < 2 || ctx->abort_callback == NULL)) {
             [cmd_buf commit];
         }
     });
 }
 
 void ggml_metal_set_abort_callback(ggml_metal_t ctx, ggml_abort_callback abort_callback, void * user_data) {
+    ggml_metal_pre_drop(ctx, "abort callback");
+
     ctx->abort_callback = abort_callback;
     ctx->abort_callback_data = user_data;
 }

@@ -371,6 +371,10 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 ggml_metal_buffer_t ggml_metal_buffer_map (ggml_metal_device_t dev, void * ptr, size_t size, size_t max_tensor_size);
 
 void   ggml_metal_buffer_free     (ggml_metal_buffer_t buf);
+
+// bumped on every buffer init/map/free (a free bumps it before any MTLBuffer is released): command buffers encoded
+// earlier and not yet committed may bind freed MTLBuffers when it changed (pre-encode, INK-10)
+uint64_t ggml_metal_buffer_gen(void);
 void * ggml_metal_buffer_get_base (ggml_metal_buffer_t buf);
 bool   ggml_metal_buffer_is_shared(ggml_metal_buffer_t buf);
 
