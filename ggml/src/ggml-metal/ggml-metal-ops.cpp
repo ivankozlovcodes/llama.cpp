@@ -213,6 +213,7 @@ enum {
     GGML_METAL_SKIP_RELBIAS = 1u << 12, GGML_METAL_SKIP_NORM = 1u << 13, GGML_METAL_SKIP_MOE = 1u << 14,
     GGML_METAL_SKIP_FFUSED  = 1u << 15, GGML_METAL_SKIP_SMALL = 1u << 16, GGML_METAL_SKIP_NOBARRIER = 1u << 17,
     GGML_METAL_SKIP_NOBARINT = 1u << 18,
+    GGML_METAL_SKIP_ACTREL   = 1u << 19, GGML_METAL_SKIP_ACTMIX = 1u << 20,
 };
 
 static unsigned ggml_metal_skip_mask(void) {
@@ -229,6 +230,7 @@ static unsigned ggml_metal_skip_mask(void) {
             { "relbias", GGML_METAL_SKIP_RELBIAS }, { "norm", GGML_METAL_SKIP_NORM }, { "moe", GGML_METAL_SKIP_MOE },
             { "ffused", GGML_METAL_SKIP_FFUSED }, { "small", GGML_METAL_SKIP_SMALL }, { "nobarrier", GGML_METAL_SKIP_NOBARRIER },
             { "nobarint", GGML_METAL_SKIP_NOBARINT },
+            { "actrel", GGML_METAL_SKIP_ACTREL }, { "actmix", GGML_METAL_SKIP_ACTMIX },
         };
         unsigned m = 0;
         for (const auto & n : names) {
@@ -277,6 +279,11 @@ static unsigned ggml_metal_skip_class(const ggml_tensor * node, const ggml_metal
     if (node->op == GGML_OP_MUL_MAT) {
         const ggml_tensor * w = node->src[0];
         if (!ggml_metal_skip_is_weight(w)) {
+            // act = actrel (rel-bias table products, K 16) + actmix (unfused depth mixes, K 2304 or L)
+            const unsigned sm = ggml_metal_skip_mask();
+            if (sm & (GGML_METAL_SKIP_ACTREL | GGML_METAL_SKIP_ACTMIX)) {
+                return w->ne[0] == 16 ? GGML_METAL_SKIP_ACTREL : GGML_METAL_SKIP_ACTMIX;
+            }
             return GGML_METAL_SKIP_ACT;
         }
         switch (w->type) {
