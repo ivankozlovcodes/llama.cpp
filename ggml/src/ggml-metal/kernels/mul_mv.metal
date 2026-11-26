@@ -1245,6 +1245,43 @@ template [[host_name("kernel_mul_mv_bf16_bf16_short")]] kernel mul_mv_t_t_short_
 template [[host_name("kernel_mul_mv_f32_bf16_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<float,  bfloat>;
 #endif
 
+// INK-13: the short (ne00 < 32) f32 mat-vec with the lanes over src1 rows and the FC_mul_mv_nsg simdgroups over src0
+// rows: the src0 row is uniform across the simdgroup and the 32 src1 rows the lanes read are a few KB that stay in
+// cache (the layout of the fast swapped-operand case in INK-11). Every output keeps the _short kernel's sum
+// (0, then x[i]*y[i] in order of i), so the result is bit-identical.
+kernel void kernel_mul_mv_f32_f32_short_t(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    const int r0 = tgpig.x*FC_mul_mv_nsg + sgitg;
+    const int r1 = tgpig.y*32 + tiisg;
+    const int im = tgpig.z;
+
+    if (r0 >= args.ne01 || r1 >= args.ne11) {
+        return;
+    }
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    device const float * x = (device const float *) (src0 + r0*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03);
+    device const float * y = (device const float *) (src1 + r1*args.nb11 + (i12)*args.nb12 + (i13)*args.nb13);
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1;
+
+    float res = 0.0f;
+
+    for (int i = 0; i < args.ne00; ++i) {
+        res += x[i] * y[i];
+    }
+
+    dst_f32[(uint64_t)r1*args.ne0 + r0] = res;
+}
+
 template<int nr0, typename args_t>
 void kernel_mul_mv_q2_K_f32_impl(
         args_t args,

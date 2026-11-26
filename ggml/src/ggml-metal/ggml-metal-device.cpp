@@ -7,6 +7,7 @@
 #include "ggml-impl.h"
 
 #include <cassert>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -1039,6 +1040,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
+// INK-13: simdgroups per threadgroup of kernel_mul_mv_f32_f32_short_t (lanes over src1 rows, bit-identical to
+// kernel_mul_mv_f32_f32_short); GGML_METAL_INK13_T=<nsg> overrides, 0 = off
+static int ggml_metal_ink13_t(void) {
+    static const int t = [] {
+        const char * env = getenv("GGML_METAL_INK13_T");
+        const int v = env ? atoi(env) : 4;
+        return v < 0 ? 0 : v > 32 ? 32 : v;
+    }();
+    return t;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1070,6 +1082,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     nr0 = 32;
                     nr1 = 1;
                     suffix = "_short";
+                    if (tsrc0 == GGML_TYPE_F32 && tsrc1 == GGML_TYPE_F32 && ne11 > 1 && ggml_metal_ink13_t() > 0) {
+                        nsg = ggml_metal_ink13_t();
+                        nr0 = nsg;
+                        nr1 = 32;
+                        suffix = "_short_t";
+                    }
                 } else {
                     nsg = std::min(4, (ne00 + 127) / 128);
                     nr0 = 2;
