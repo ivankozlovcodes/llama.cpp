@@ -331,7 +331,11 @@ ggml_tensor * llama_model_inkling2::graph::ctrl_gain_forget(ggml_tensor * forget
             build_hadamard_input(forget, gate) != gate || build_hadamard_input(gain, gate) != gate) {
         return nullptr;
     }
-    ggml_tensor * w = ggml_view_2d(ctx0, forget, forget->ne[0], 2*forget->ne[1], forget->nb[1], 0);
+    // not a view (a view may not reach past its source): a tensor over the storage of both, already allocated
+    ggml_tensor * w = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, forget->ne[0], 2*forget->ne[1]);
+    w->data   = forget->data;
+    w->buffer = forget->buffer;
+    ggml_format_name(w, "%s|gain", forget->name);
     ggml_tensor * res = ggml_mul_mat(ctx0, w, gate);
     prec_policy.apply(res, forget);
     return res;
