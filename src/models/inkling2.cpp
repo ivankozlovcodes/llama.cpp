@@ -2,6 +2,7 @@
 #include "../llama-memory-hybrid-iswa.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -308,6 +309,34 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
 }
 
+// INK-14: forget and gain [n_rank -> n_embd] of one control as one [n_rank -> 2*n_embd] mat-mul, when the two f32
+// weights lie back to back in one buffer (forget first, as the GGUF stores them) and nothing else touches them
+// (no LoRA, weight scale or Hadamard input); single-token graphs only (the views of a batch are strided, which the
+// fused tail does not take). LLAMA_INKLING_GF1=0 keeps the two mat-vecs. Returns nullptr when it does not apply.
+static bool inkling2_gf1_enabled() {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_INKLING_GF1");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return on;
+}
+
+ggml_tensor * llama_model_inkling2::graph::ctrl_gain_forget(ggml_tensor * forget, ggml_tensor * gain, ggml_tensor * gate) {
+    if (!inkling2_gf1_enabled() || gate->ne[1] != 1 || ggml_nrows(gate) != 1 || !loras->empty() ||
+            forget->type != GGML_TYPE_F32 || gain->type != GGML_TYPE_F32 || !ggml_are_same_shape(forget, gain) ||
+            !ggml_is_contiguous(forget) || !ggml_is_contiguous(gain) || forget->view_src || gain->view_src ||
+            !forget->buffer || forget->buffer != gain->buffer || !forget->data ||
+            (const char *) forget->data + ggml_nbytes(forget) != (const char *) gain->data ||
+            model.get_w_scale(forget) || model.get_w_scale(gain) ||
+            build_hadamard_input(forget, gate) != gate || build_hadamard_input(gain, gate) != gate) {
+        return nullptr;
+    }
+    ggml_tensor * w = ggml_view_2d(ctx0, forget, forget->ne[0], 2*forget->ne[1], forget->nb[1], 0);
+    ggml_tensor * res = ggml_mul_mat(ctx0, w, gate);
+    prec_policy.apply(res, forget);
+    return res;
+}
+
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
 // cur_norm and message_norm are cur and message RMS-normalized
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * cur_norm, ggml_tensor * message, ggml_tensor * message_norm,
@@ -317,8 +346,18 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
 
     // both projections first, so that the elementwise tail (tanh mul sub tanh mul add) is one run of nodes
     // that backends can fuse (graph order only, the math is unchanged; as in realugbun/llama.cpp inkling2-speed)
-    ggml_tensor * gain   = build_lora_mm(loop.ctrl_gain[ctrl],   gate);
-    ggml_tensor * forget = build_lora_mm(loop.ctrl_forget[ctrl], gate);
+    ggml_tensor * gain   = nullptr;
+    ggml_tensor * forget = nullptr;
+    if (ggml_tensor * both = ctrl_gain_forget(loop.ctrl_forget[ctrl], loop.ctrl_gain[ctrl], gate)) {
+        // INK-14: one mat-vec over forget|gain, which lie back to back in the weight buffer (each output row is the
+        // same dot product as in its own mat-vec, so the result is bit-identical); half the dispatches
+        const int64_t n = loop.ctrl_gain[ctrl]->ne[1];
+        forget = ggml_view_2d(ctx0, both, n, both->ne[1], both->nb[1], 0);
+        gain   = ggml_view_2d(ctx0, both, n, both->ne[1], both->nb[1], n*both->nb[0]);
+    } else {
+        gain   = build_lora_mm(loop.ctrl_gain[ctrl],   gate);
+        forget = build_lora_mm(loop.ctrl_forget[ctrl], gate);
+    }
     ggml_build_forward_expand(gf, forget);
     ggml_build_forward_expand(gf, gain);
 

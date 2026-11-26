@@ -2627,6 +2627,7 @@ struct llama_model_inkling2 : public llama_model_base {
                 int64_t offset);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * cur_norm, ggml_tensor * message, ggml_tensor * message_norm,
                 const loop_layer & loop, int ctrl);
+        ggml_tensor * ctrl_gain_forget(ggml_tensor * forget, ggml_tensor * gain, ggml_tensor * gate);
 
     protected:
         // the helpers alone, a derived graph builds its own body
