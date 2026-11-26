@@ -1105,7 +1105,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                         nsg = 4;
                         nr0 = 32*nsg;
                         nr1 = 32;
-                        smem = (size_t) nr1*ne00*sizeof(float);
+                        smem = (size_t) (nr1 + nr0)*ne00*sizeof(float);
                         suffix = "_short_c";
                     }
                 } else {

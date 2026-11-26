@@ -1307,12 +1307,24 @@ kernel void kernel_mul_mv_f32_f32_short_c(
 
     const int n1 = min(NR1, args.ne11 - r1b);
 
-    threadgroup float * ys = (threadgroup float *) shmem;
+    threadgroup float * ys = (threadgroup float *) shmem;          // [n1][ne00]
+    threadgroup float * xs = ys + NR1*args.ne00;                    // [ne00][nth], transposed: conflict-free reads
 
-    for (int t = sgitg*32 + tiisg; t < n1*args.ne00; t += nth) {
+    const int tid = sgitg*32 + tiisg;
+    const int r0b = tgpig.x*nth;
+    const int n0  = min(nth, args.ne01 - r0b);
+
+    for (int t = tid; t < n1*args.ne00; t += nth) {
         const int j = t/args.ne00;
         const int i = t - j*args.ne00;
         ys[t] = ((device const float *) (src1 + (uint64_t)(r1b + j)*args.nb11 + (uint64_t)i12*args.nb12 + (uint64_t)i13*args.nb13))[i];
+    }
+
+    device const char * x0 = src0 + (uint64_t)(i12/FC_mul_mv_r2)*args.nb02 + (uint64_t)(i13/FC_mul_mv_r3)*args.nb03;
+    for (int t = tid; t < n0*args.ne00; t += nth) {
+        const int r = t/args.ne00;
+        const int i = t - r*args.ne00;
+        xs[i*nth + r] = ((device const float *) (x0 + (uint64_t)(r0b + r)*args.nb01))[i];
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1320,8 +1332,6 @@ kernel void kernel_mul_mv_f32_f32_short_c(
     if (r0 >= args.ne01) {
         return;
     }
-
-    device const float * x = (device const float *) (src0 + (uint64_t)r0*args.nb01 + (uint64_t)(i12/FC_mul_mv_r2)*args.nb02 + (uint64_t)(i13/FC_mul_mv_r3)*args.nb03);
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1;
 
@@ -1331,7 +1341,7 @@ kernel void kernel_mul_mv_f32_f32_short_c(
         float res = 0.0f;
 
         for (int i = 0; i < args.ne00; ++i) {
-            res += x[i] * y[i];
+            res += xs[i*nth + tid] * y[i];
         }
 
         dst_f32[(uint64_t)(r1b + j)*args.ne0 + r0] = res;
