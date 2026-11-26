@@ -865,7 +865,7 @@ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_A
 
 // ---- Inkling 2 glue chains (ported from the CUDA fusions of realugbun/llama.cpp, branch inkling2-speed) ----
 
-// GGML_METAL_NO_INK_FUSE=all, or a comma list of clip,conv,dyn,ctrl,situ,relbias,mix: turn those Inkling fusions off
+// GGML_METAL_NO_INK_FUSE=all, or a comma list of clip,conv,dyn,ctrl,situ,relbias,mix,escale: turn those Inkling fusions off
 // (for A/B and for checking each fusion against the unfused graph); the stock fusions are not affected
 static bool ggml_metal_ink_fuse_off(const char * name) {
     static const char * env = getenv("GGML_METAL_NO_INK_FUSE");
@@ -882,6 +882,61 @@ static bool ggml_metal_ink_fuse_off(const char * name) {
         }
     }
     return false;
+}
+
+// INK-9: the NVFP4 per-expert scale of build_lora_mm_id, res = mul_mat_id(w, x, ids) * get_rows(repeat(w_s), ids),
+// applied in the store of the mat-vec (kernel_mul_mv_id_nvfp4_f32_ws): dst = sum * w_s[expert], the same single f32
+// multiply the MUL does, so the result is bit-identical. Only the mat-vec path (fewer than 32 tokens) is fused.
+static const std::vector<ggml_op> ops_exp_scale = { GGML_OP_MUL_MAT_ID, GGML_OP_REPEAT, GGML_OP_GET_ROWS, GGML_OP_MUL };
+
+static bool ggml_metal_fusion_check_exp_scale(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_ink_fuse_off("escale")) {
+        return false;
+    }
+    const ggml_tensor * mm  = nodes[0];
+    const ggml_tensor * rep = nodes[1];
+    const ggml_tensor * gr  = nodes[2];
+    const ggml_tensor * mul = nodes[3];
+    const ggml_tensor * s   = rep->src[0]; // w_s reshaped to [1, n_expert, 1, 1]
+    if (mm->src[0]->type != GGML_TYPE_NVFP4 || mm->src[1]->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+        ggml_metal_op_mul_mat_id_use_mm(mm, true)) {
+        return false;
+    }
+    if (s == nullptr || s->type != GGML_TYPE_F32 || s->ne[0] != 1 || s->ne[1] != mm->src[0]->ne[2] || s->ne[2] != 1 || s->ne[3] != 1 ||
+        s->nb[1] != sizeof(float) || !ggml_is_contiguous(s)) {
+        return false;
+    }
+    if (rep->type != GGML_TYPE_F32 || rep->ne[0] != 1 || rep->ne[1] != s->ne[1] || rep->ne[3] != 1) {
+        return false;
+    }
+    if (gr->src[0] != rep || gr->src[1] != mm->src[2] || gr->type != GGML_TYPE_F32 ||
+        gr->ne[0] != 1 || gr->ne[1] != mm->ne[1] || gr->ne[2] != mm->ne[2] || gr->ne[3] != 1) {
+        return false;
+    }
+    if (mul->src[0] != mm || mul->src[1] != gr || mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(mul, mm) ||
+        !ggml_is_contiguous(mul) || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+    int outputs[1] = { node_idxs[idx + 3] };
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 4, fusion->ops.data(), outputs, 1)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL) {
+        // the kernel reads src0, src1, ids and w_s while it writes mul
+        const ggml_tensor * rd[] = { mm->src[0], mm->src[1], mm->src[2], s };
+        for (const ggml_tensor * t : rd) {
+            if (ggml_metal_fusion_overlap(mul, t)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // the raw node range of a chain, without the views of tensors computed before it (they only name memory)
@@ -1688,6 +1743,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
+
+    { GGML_METAL_FUSION_EXP_SCALE, ops_exp_scale, {}, true, ggml_metal_fusion_check_exp_scale },
 
     { GGML_METAL_FUSION_L2_CLIP, ops_l2_clip,        {}, true, ggml_metal_fusion_check_l2_clip },
 

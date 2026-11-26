@@ -53,6 +53,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_RELBIAS,      // SUB CONT GET_ROWS CONT ADD CPY (Inkling 2 relative-position mask)
     GGML_METAL_FUSION_CONV_DYN,     // CONV_STATE with 4 input-dependent taps per head (Inkling 2 full-attention K/V)
     GGML_METAL_FUSION_MIX,          // RMS_NORM [CONCAT] CONT REPEAT MUL_MAT SOFT_MAX MUL_MAT (Inkling 2 attention over depth)
+    GGML_METAL_FUSION_EXP_SCALE,    // MUL_MAT_ID (NVFP4, mat-vec) + REPEAT + GET_ROWS + MUL (per-expert weight scale in the store)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
