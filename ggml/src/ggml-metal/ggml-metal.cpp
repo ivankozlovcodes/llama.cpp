@@ -662,7 +662,7 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
     // node (after the reorder) removes those false dependencies; a budget of 64 MiB per graph bounds the extra memory.
     // GGML_METAL_NOALIAS=0 (or GGML_METAL_INK12=0) turns it off. Kernels and their order are unchanged by this.
     static const bool noalias = !ggml_metal_ink12_off() && !(getenv("GGML_METAL_NOALIAS") && atoi(getenv("GGML_METAL_NOALIAS")) == 0);
-    if (noalias && cgraph->n_nodes > 1) {
+    if (noalias && cgraph->n_nodes > 1 && ggml_metal_ink12_graph(cgraph)) {
         constexpr size_t max_tensor = 1u << 20;
         constexpr size_t budget     = 64u << 20;
         ggml_tensor * until = cgraph->nodes[cgraph->n_nodes - 1];

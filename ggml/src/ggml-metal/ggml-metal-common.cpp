@@ -5,6 +5,8 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <algorithm>
+#include <cstring>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -382,7 +384,38 @@ static bool ggml_metal_reorder_safe(void) {
     return safe;
 }
 
-static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes) {
+// tokens in a graph: the largest batch any weight mat-mul sees (src0 a leaf weight). decode graphs are 1
+static int64_t ggml_metal_graph_n_tokens(const ggml_cgraph * gf) {
+    int64_t nt = 0;
+    for (int i = 0; i < gf->n_nodes; i++) {
+        const ggml_tensor * t = gf->nodes[i];
+        if ((t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_MUL_MAT_ID) || !t->src[0] || !t->src[1] ||
+            t->src[0]->op != GGML_OP_NONE || (t->src[0]->flags & GGML_TENSOR_FLAG_INPUT)) {
+            continue;
+        }
+        const ggml_tensor * b = t->src[1];
+        const int64_t k = t->op == GGML_OP_MUL_MAT_ID ? b->ne[2]*b->ne[3] : b->ne[1]*b->ne[2]*b->ne[3];
+        nt = std::max(nt, k);
+    }
+    return nt;
+}
+
+bool ggml_metal_ink12_graph(const ggml_cgraph * gf) {
+    if (ggml_metal_ink12_off()) {
+        return false;
+    }
+    // GGML_METAL_INK12_SCOPE=k1: only single-token (decode) graphs, which are built once and reused for many tokens; prompt and
+    // verify graphs are built and thrown away, so they would pay the wider reorder's CPU cost for one run (INK-12 smoke)
+    static const bool k1 = getenv("GGML_METAL_INK12_SCOPE") && strcmp(getenv("GGML_METAL_INK12_SCOPE"), "k1") == 0;
+    // GGML_METAL_INK12_MIN_NODES=<n>: only graphs with at least n nodes
+    static const int min_nodes = getenv("GGML_METAL_INK12_MIN_NODES") ? atoi(getenv("GGML_METAL_INK12_MIN_NODES")) : 0;
+    if (gf->n_nodes < min_nodes) {
+        return false;
+    }
+    return !k1 || ggml_metal_graph_n_tokens(gf) == 1;
+}
+
+static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes, bool ink12) {
     // helper to add node src and dst ranges
     const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
         // only external sources matter: sources produced by the fused group are internal
@@ -541,7 +574,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
                 // of its fused group) are checked against both sets below, so any op can move past any op it does not
                 // conflict with. The old stop (GGML_METAL_REORDER_SAFE=1, or GGML_METAL_INK12=0) blocked 134 CONCAT and
                 // 48 PAD per Inkling token from ever moving, which kept ~450 barriers that the dependencies do not need.
-                if (ggml_metal_reorder_safe() && !h_safe(node1.op())) {
+                if ((!ink12 || ggml_metal_reorder_safe()) && !h_safe(node1.op())) {
                     break;
                 }
 
@@ -618,7 +651,7 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
 
 #if 1
     // reorder to improve concurrency
-    const auto order = ggml_metal_graph_optimize_reorder(nodes);
+    const auto order = ggml_metal_graph_optimize_reorder(nodes, ggml_metal_ink12_graph(gf));
 #else
     std::vector<int> order(nodes.size());
     for (size_t i = 0; i < nodes.size(); i++) {
