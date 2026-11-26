@@ -512,9 +512,12 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             h_add(mrs1, node0);
 
             // that many nodes forward to search for a concurrent node
-            // INK-11 test switch GGML_METAL_REORDER_WIDE=1: 512 nodes forward and no stop at ops outside h_safe
-            static const bool wide = getenv("GGML_METAL_REORDER_WIDE") != nullptr;
-            const int N_FORWARD = wide ? 512 : 64;
+            // INK-11 test switches: GGML_METAL_REORDER_WIDE=1 = 512 nodes forward + no stop at ops outside h_safe;
+            // GGML_METAL_REORDER_FWD=<n> sets the lookahead alone, GGML_METAL_REORDER_NOSAFE=1 removes the stop alone
+            static const bool wide   = getenv("GGML_METAL_REORDER_WIDE") != nullptr;
+            static const int  fwd    = getenv("GGML_METAL_REORDER_FWD") ? atoi(getenv("GGML_METAL_REORDER_FWD")) : (wide ? 512 : 64);
+            static const bool nosafe = wide || getenv("GGML_METAL_REORDER_NOSAFE") != nullptr;
+            const int N_FORWARD = fwd;
 
             for (int i1 = i0 + 1; i1 < i0 + N_FORWARD && i1 < n; i1++) {
                 if (used[i1]) {
@@ -524,7 +527,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
                 const auto & node1 = nodes[i1];
 
                 // disallow reordering of certain ops
-                if (!wide && !h_safe(node1.op())) {
+                if (!nosafe && !h_safe(node1.op())) {
                     break;
                 }
 
@@ -565,6 +568,9 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
 
 void ggml_graph_optimize(ggml_cgraph * gf) {
     const int n = gf->n_nodes;
+    // INK-11 test switch GGML_METAL_OPT_TIME=1: log the time of this pass per call
+    static const bool opt_time = getenv("GGML_METAL_OPT_TIME") != nullptr;
+    const int64_t t_opt0 = opt_time ? ggml_time_us() : 0;
 
     std::vector<node_info> nodes;
     nodes.reserve(gf->n_nodes);
@@ -616,5 +622,9 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
                 gf->nodes[j++] = fused;
             }
         }
+    }
+
+    if (opt_time) {
+        GGML_LOG_INFO("%s: INK-11 graph optimize: %d nodes, %.3f ms\n", __func__, n, (ggml_time_us() - t_opt0)/1000.0);
     }
 }
