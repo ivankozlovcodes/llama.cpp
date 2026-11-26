@@ -1040,17 +1040,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
-// INK-13: src1 rows per thread of the short f32 x f32 mat-vec (kernel_mul_mv_f32_f32_short_r1, bit-identical to
-// kernel_mul_mv_f32_f32_short); GGML_METAL_INK13_R1=<n> overrides, 1 = the _short kernel
-static int ggml_metal_ink13_r1(void) {
-    static const int r1 = [] {
-        const char * env = getenv("GGML_METAL_INK13_R1");
-        const int v = env ? atoi(env) : 1;
-        return v < 1 ? 1 : v > 64 ? 64 : v;
-    }();
-    return r1;
-}
-
 // INK-13: simdgroups per threadgroup of kernel_mul_mv_f32_f32_short_t (lanes over src1 rows, bit-identical to
 // kernel_mul_mv_f32_f32_short); GGML_METAL_INK13_T=<nsg> overrides, 0 = off
 static int ggml_metal_ink13_t(void) {
@@ -1098,9 +1087,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                         nr0 = nsg;
                         nr1 = 32;
                         suffix = "_short_t";
-                    } else if (tsrc0 == GGML_TYPE_F32 && tsrc1 == GGML_TYPE_F32 && ne11 > 1 && ggml_metal_ink13_r1() > 1) {
-                        nr1 = std::min<int>(ggml_metal_ink13_r1(), ne11);
-                        suffix = "_short_r1";
                     }
                 } else {
                     nsg = std::min(4, (ne00 + 127) / 128);
@@ -1292,7 +1278,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     const int16_t r3 = (int16_t) (ne13 / ne03);
 
     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d_nr1=%d", base, nsg, ne12, r2, r3, split, nr1);
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1303,7 +1289,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         ggml_metal_cv_set_int16(cv, r2,             FC_MUL_MV + 3);
         ggml_metal_cv_set_int16(cv, r3,             FC_MUL_MV + 4);
         ggml_metal_cv_set_bool (cv, split,          FC_MUL_MV + 5);
-        ggml_metal_cv_set_int16(cv, (int16_t) nr1,  FC_MUL_MV + 6);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
