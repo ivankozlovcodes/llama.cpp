@@ -183,7 +183,8 @@ ggml_tensor * ggml_metal_op_node(ggml_metal_op_t ctx, int idx) {
 // classes: experts (MUL_MAT_ID, incl. the fused expert scale), q8 (MUL_MAT q8_0 weights), f32w (MUL_MAT f32 weights),
 // head (MUL_MAT q6_K), otherw (other weight MUL_MATs), act (MUL_MAT of two activations), attn (FLASH_ATTN_EXT),
 // fused groups by fusion: mix situ conv ctrl clip relbias norm moe ffused (any other fusion), small (all other unfused ops);
-// nobarrier: never put a memory barrier (races). Read once.
+// nobarrier: never put a memory barrier (races; ids read from aliased memory go out of range, so invalid for timing);
+// nobarint: keep a barrier only before and after a dispatch that reads an integer tensor (ids, row indices), drop all others. Read once.
 enum {
     GGML_METAL_SKIP_EXPERTS = 1u << 0, GGML_METAL_SKIP_Q8   = 1u << 1, GGML_METAL_SKIP_F32W  = 1u << 2,
     GGML_METAL_SKIP_HEAD    = 1u << 3, GGML_METAL_SKIP_OTHW = 1u << 4, GGML_METAL_SKIP_ACT   = 1u << 5,
@@ -191,6 +192,7 @@ enum {
     GGML_METAL_SKIP_CONV    = 1u << 9, GGML_METAL_SKIP_CTRL = 1u << 10, GGML_METAL_SKIP_CLIP = 1u << 11,
     GGML_METAL_SKIP_RELBIAS = 1u << 12, GGML_METAL_SKIP_NORM = 1u << 13, GGML_METAL_SKIP_MOE = 1u << 14,
     GGML_METAL_SKIP_FFUSED  = 1u << 15, GGML_METAL_SKIP_SMALL = 1u << 16, GGML_METAL_SKIP_NOBARRIER = 1u << 17,
+    GGML_METAL_SKIP_NOBARINT = 1u << 18,
 };
 
 static unsigned ggml_metal_skip_mask(void) {
@@ -206,6 +208,7 @@ static unsigned ggml_metal_skip_mask(void) {
             { "conv", GGML_METAL_SKIP_CONV }, { "ctrl", GGML_METAL_SKIP_CTRL }, { "clip", GGML_METAL_SKIP_CLIP },
             { "relbias", GGML_METAL_SKIP_RELBIAS }, { "norm", GGML_METAL_SKIP_NORM }, { "moe", GGML_METAL_SKIP_MOE },
             { "ffused", GGML_METAL_SKIP_FFUSED }, { "small", GGML_METAL_SKIP_SMALL }, { "nobarrier", GGML_METAL_SKIP_NOBARRIER },
+            { "nobarint", GGML_METAL_SKIP_NOBARINT },
         };
         unsigned m = 0;
         for (const auto & n : names) {
@@ -269,12 +272,29 @@ static unsigned ggml_metal_skip_class(const ggml_tensor * node, const ggml_metal
     return GGML_METAL_SKIP_SMALL;
 }
 
+// INK-11 nobarint: whether the dispatch being encoded / the previous one reads an integer tensor
+static thread_local bool g_skip_int_cur  = false;
+static thread_local bool g_skip_int_prev = false;
+
+static bool ggml_metal_skip_reads_int(ggml_metal_op_t ctx, int idx, int n) {
+    for (int k = 0; k < n; ++k) {
+        const ggml_tensor * t = ctx->node(idx + k);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (t->src[j] && (t->src[j]->type == GGML_TYPE_I32 || t->src[j]->type == GGML_TYPE_I64)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
     if (!ctx->mem_ranges) {
         return true;
     }
 
-    if (!(ggml_metal_skip_mask() & GGML_METAL_SKIP_NOBARRIER)) {
+    const unsigned sm = ggml_metal_skip_mask();
+    if (!(sm & GGML_METAL_SKIP_NOBARRIER) && (!(sm & GGML_METAL_SKIP_NOBARINT) || g_skip_int_cur || g_skip_int_prev)) {
         ggml_metal_encoder_memory_barrier(ctx->enc);
     }
 
@@ -344,6 +364,20 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         }
         if (ggml_metal_skip_mask() & ggml_metal_skip_class(node, fusion)) {
             return n;
+        }
+    }
+
+    if (ggml_metal_skip_mask() & GGML_METAL_SKIP_NOBARINT) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->use_fusion() ? ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n) : nullptr;
+        if (fusion == nullptr) {
+            n = 1;
+        }
+        g_skip_int_prev = g_skip_int_cur;
+        g_skip_int_cur  = ggml_metal_skip_reads_int(ctx, idx, n);
+        if (g_skip_int_cur || g_skip_int_prev) {
+            // force the barrier so the int reader starts after its producers and finishes before anything that overwrites it
+            ggml_metal_op_concurrency_reset(ctx);
         }
     }
 
