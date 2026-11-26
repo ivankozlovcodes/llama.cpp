@@ -198,12 +198,105 @@ int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {
     return ctx->n_nodes();
 }
 
+// INK-11 test switch (timing only, the output is garbage): GGML_METAL_SKIP=<comma list> does not encode the dispatches
+// of those classes, so the change in GPU span is their real in-graph cost including the barriers they add.
+// classes: experts (MUL_MAT_ID, incl. the fused expert scale), q8 (MUL_MAT q8_0 weights), f32w (MUL_MAT f32 weights),
+// head (MUL_MAT q6_K), otherw (other weight MUL_MATs), act (MUL_MAT of two activations), attn (FLASH_ATTN_EXT),
+// fused groups by fusion: mix situ conv ctrl clip relbias norm moe ffused (any other fusion), small (all other unfused ops);
+// nobarrier: never put a memory barrier (races). Read once.
+enum {
+    GGML_METAL_SKIP_EXPERTS = 1u << 0, GGML_METAL_SKIP_Q8   = 1u << 1, GGML_METAL_SKIP_F32W  = 1u << 2,
+    GGML_METAL_SKIP_HEAD    = 1u << 3, GGML_METAL_SKIP_OTHW = 1u << 4, GGML_METAL_SKIP_ACT   = 1u << 5,
+    GGML_METAL_SKIP_ATTN    = 1u << 6, GGML_METAL_SKIP_MIX  = 1u << 7, GGML_METAL_SKIP_SITU  = 1u << 8,
+    GGML_METAL_SKIP_CONV    = 1u << 9, GGML_METAL_SKIP_CTRL = 1u << 10, GGML_METAL_SKIP_CLIP = 1u << 11,
+    GGML_METAL_SKIP_RELBIAS = 1u << 12, GGML_METAL_SKIP_NORM = 1u << 13, GGML_METAL_SKIP_MOE = 1u << 14,
+    GGML_METAL_SKIP_FFUSED  = 1u << 15, GGML_METAL_SKIP_SMALL = 1u << 16, GGML_METAL_SKIP_NOBARRIER = 1u << 17,
+};
+
+static unsigned ggml_metal_skip_mask(void) {
+    static const unsigned mask = [] {
+        const char * env = getenv("GGML_METAL_SKIP");
+        if (!env) {
+            return 0u;
+        }
+        static const struct { const char * name; unsigned bit; } names[] = {
+            { "experts", GGML_METAL_SKIP_EXPERTS }, { "q8", GGML_METAL_SKIP_Q8 }, { "f32w", GGML_METAL_SKIP_F32W },
+            { "head", GGML_METAL_SKIP_HEAD }, { "otherw", GGML_METAL_SKIP_OTHW }, { "act", GGML_METAL_SKIP_ACT },
+            { "attn", GGML_METAL_SKIP_ATTN }, { "mix", GGML_METAL_SKIP_MIX }, { "situ", GGML_METAL_SKIP_SITU },
+            { "conv", GGML_METAL_SKIP_CONV }, { "ctrl", GGML_METAL_SKIP_CTRL }, { "clip", GGML_METAL_SKIP_CLIP },
+            { "relbias", GGML_METAL_SKIP_RELBIAS }, { "norm", GGML_METAL_SKIP_NORM }, { "moe", GGML_METAL_SKIP_MOE },
+            { "ffused", GGML_METAL_SKIP_FFUSED }, { "small", GGML_METAL_SKIP_SMALL }, { "nobarrier", GGML_METAL_SKIP_NOBARRIER },
+        };
+        unsigned m = 0;
+        for (const auto & n : names) {
+            const size_t l = strlen(n.name);
+            for (const char * p = env; (p = strstr(p, n.name)) != nullptr; p += l) {
+                if ((p == env || p[-1] == ',') && (p[l] == '\0' || p[l] == ',')) {
+                    m |= n.bit;
+                }
+            }
+        }
+        GGML_LOG_INFO("%s: GGML_METAL_SKIP=%s (mask 0x%x): timing only, the output is garbage\n", __func__, env, m);
+        return m;
+    }();
+    return mask;
+}
+
+static bool ggml_metal_skip_is_weight(const ggml_tensor * t) {
+    const ggml_tensor * s = t->view_src ? t->view_src : t;
+    return s->buffer && ggml_backend_buffer_get_usage(s->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
+static unsigned ggml_metal_skip_class(const ggml_tensor * node, const ggml_metal_fusion * fusion) {
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        return GGML_METAL_SKIP_EXPERTS;
+    }
+    if (fusion) {
+        switch (ggml_metal_fusion_get_id(fusion)) {
+            case GGML_METAL_FUSION_MIX:        return GGML_METAL_SKIP_MIX;
+            case GGML_METAL_FUSION_SITU:       return GGML_METAL_SKIP_SITU;
+            case GGML_METAL_FUSION_CONV_STATE:
+            case GGML_METAL_FUSION_CONV_DYN:   return GGML_METAL_SKIP_CONV;
+            case GGML_METAL_FUSION_CTRL_TAIL:  return GGML_METAL_SKIP_CTRL;
+            case GGML_METAL_FUSION_L2_CLIP:    return GGML_METAL_SKIP_CLIP;
+            case GGML_METAL_FUSION_RELBIAS:    return GGML_METAL_SKIP_RELBIAS;
+            case GGML_METAL_FUSION_NORM_MUL:
+            case GGML_METAL_FUSION_NORM_MUL_ADD:
+            case GGML_METAL_FUSION_NORM_SCALE: return GGML_METAL_SKIP_NORM;
+            case GGML_METAL_FUSION_TOPK_MOE:
+            case GGML_METAL_FUSION_MOE_REDUCE: return GGML_METAL_SKIP_MOE;
+            default: break;
+        }
+        if (node->op != GGML_OP_MUL_MAT) {
+            return GGML_METAL_SKIP_FFUSED;
+        }
+    }
+    if (node->op == GGML_OP_MUL_MAT) {
+        const ggml_tensor * w = node->src[0];
+        if (!ggml_metal_skip_is_weight(w)) {
+            return GGML_METAL_SKIP_ACT;
+        }
+        switch (w->type) {
+            case GGML_TYPE_Q8_0: return GGML_METAL_SKIP_Q8;
+            case GGML_TYPE_F32:  return GGML_METAL_SKIP_F32W;
+            case GGML_TYPE_Q6_K: return GGML_METAL_SKIP_HEAD;
+            default:             return GGML_METAL_SKIP_OTHW;
+        }
+    }
+    if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+        return GGML_METAL_SKIP_ATTN;
+    }
+    return GGML_METAL_SKIP_SMALL;
+}
+
 static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
     if (!ctx->mem_ranges) {
         return true;
     }
 
-    ggml_metal_encoder_memory_barrier(ctx->enc);
+    if (!(ggml_metal_skip_mask() & GGML_METAL_SKIP_NOBARRIER)) {
+        ggml_metal_encoder_memory_barrier(ctx->enc);
+    }
 
     ggml_mem_ranges_reset(ctx->mem_ranges);
 
@@ -373,6 +466,17 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     int n_fuse = 1;
+
+    if (ggml_metal_skip_mask() & ~GGML_METAL_SKIP_NOBARRIER) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->use_fusion() ? ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n) : nullptr;
+        if (fusion == nullptr) {
+            n = 1;
+        }
+        if (ggml_metal_skip_mask() & ggml_metal_skip_class(node, fusion)) {
+            return n;
+        }
+    }
 
     // check if the current node can run concurrently with other nodes before it
     // the condition is that:
