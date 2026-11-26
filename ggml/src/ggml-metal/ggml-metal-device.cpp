@@ -1051,6 +1051,18 @@ static int ggml_metal_ink13_t(void) {
     return t;
 }
 
+// INK-15: the short (ne00 < 32) f32 mat-vec of a batch (ne11*ne12*ne13 src1 rows >= this, prefill) takes
+// kernel_mul_mv_f32_f32_short_c (src1 rows staged in threadgroup memory, lanes over src0 rows, coalesced writes;
+// bit-identical); GGML_METAL_INK15_C=<min rows> overrides 256, 0 = off
+static int64_t ggml_metal_ink15_c(void) {
+    static const int64_t c = [] {
+        const char * env = getenv("GGML_METAL_INK15_C");
+        const long long v = env ? atoll(env) : 256;
+        return (int64_t) (v < 0 ? 0 : v);
+    }();
+    return c;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1087,6 +1099,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                         nr0 = nsg;
                         nr1 = 32;
                         suffix = "_short_t";
+                    }
+                    if (tsrc0 == GGML_TYPE_F32 && tsrc1 == GGML_TYPE_F32 && ggml_metal_ink15_c() > 0 &&
+                            (int64_t) ne11*ne12*ne13 >= ggml_metal_ink15_c()) {
+                        nsg = 4;
+                        nr0 = 32*nsg;
+                        nr1 = 32;
+                        smem = (size_t) nr1*ne00*sizeof(float);
+                        suffix = "_short_c";
                     }
                 } else {
                     nsg = std::min(4, (ne00 + 127) / 128);

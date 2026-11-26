@@ -1282,6 +1282,62 @@ kernel void kernel_mul_mv_f32_f32_short_t(
     dst_f32[(uint64_t)r1*args.ne0 + r0] = res;
 }
 
+// INK-15: the short (ne00 < 32) f32 mat-vec of a batch (prefill: the rel-bias table products [16, 1024]x[16, 24, 512] and
+// the res-query mixes [2, 2304, 512]x[2, 4, 512]). A threadgroup of FC_mul_mv_nsg simdgroups stages 32 src1 rows in
+// threadgroup memory; the lanes run over 32*nsg src0 rows and each thread loops over the staged rows, so the stores of a
+// simdgroup are 32 consecutive floats (kernel_mul_mv_f32_f32_short_t stores 32 floats ne0 apart). Every output keeps
+// the sum of the _short kernels (0, then x[i]*y[i] in order of i), so the result is bit-identical.
+kernel void kernel_mul_mv_f32_f32_short_c(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    constexpr int NR1 = 32;
+    const int nth = 32*FC_mul_mv_nsg;
+    const int r0  = tgpig.x*nth + sgitg*32 + tiisg;
+    const int r1b = tgpig.y*NR1;
+    const int im  = tgpig.z;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const int n1 = min(NR1, args.ne11 - r1b);
+
+    threadgroup float * ys = (threadgroup float *) shmem;
+
+    for (int t = sgitg*32 + tiisg; t < n1*args.ne00; t += nth) {
+        const int j = t/args.ne00;
+        const int i = t - j*args.ne00;
+        ys[t] = ((device const float *) (src1 + (uint64_t)(r1b + j)*args.nb11 + (uint64_t)i12*args.nb12 + (uint64_t)i13*args.nb13))[i];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (r0 >= args.ne01) {
+        return;
+    }
+
+    device const float * x = (device const float *) (src0 + (uint64_t)r0*args.nb01 + (uint64_t)(i12/FC_mul_mv_r2)*args.nb02 + (uint64_t)(i13/FC_mul_mv_r3)*args.nb03);
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1;
+
+    for (int j = 0; j < n1; ++j) {
+        threadgroup const float * y = ys + j*args.ne00;
+
+        float res = 0.0f;
+
+        for (int i = 0; i < args.ne00; ++i) {
+            res += x[i] * y[i];
+        }
+
+        dst_f32[(uint64_t)(r1b + j)*args.ne0 + r0] = res;
+    }
+}
+
 template<int nr0, typename args_t>
 void kernel_mul_mv_q2_K_f32_impl(
         args_t args,
