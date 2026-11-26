@@ -404,11 +404,14 @@ bool ggml_metal_ink12_graph(const ggml_cgraph * gf) {
     if (ggml_metal_ink12_off()) {
         return false;
     }
-    // GGML_METAL_INK12_SCOPE=k1: only single-token (decode) graphs, which are built once and reused for many tokens; prompt and
-    // verify graphs are built and thrown away, so they would pay the wider reorder's CPU cost for one run (INK-12 smoke)
-    static const bool k1 = getenv("GGML_METAL_INK12_SCOPE") && strcmp(getenv("GGML_METAL_INK12_SCOPE"), "k1") == 0;
-    // GGML_METAL_INK12_MIN_NODES=<n>: only graphs with at least n nodes
-    static const int min_nodes = getenv("GGML_METAL_INK12_MIN_NODES") ? atoi(getenv("GGML_METAL_INK12_MIN_NODES")) : 0;
+    // default: only single-token (decode) graphs of at least 6000 nodes (INK-12 mini-smoke, arm k1mn: Inkling-2-Mini decode,
+    // 10.9k nodes, +5.6-6.9% tg; every other preset within 0.3% of build-9 on tg, pp and TTFT).
+    // - prompt and verify graphs are built and thrown away, so the wider reorder's CPU cost (13-17 ms per build) is paid for one
+    //   run: short-prompt pp -6% (Inkling) to -13% (27B MTP) when applied to them. GGML_METAL_INK12_SCOPE=all applies it there too.
+    // - the no-reuse half costs the dense 27B decode (2-4k nodes) 4.3% tg and, beside Inkling at 131k, its GPU memory (OOM in G4b).
+    //   GGML_METAL_INK12_MIN_NODES=<n> changes the node floor (0 = every graph).
+    static const bool k1 = !(getenv("GGML_METAL_INK12_SCOPE") && strcmp(getenv("GGML_METAL_INK12_SCOPE"), "all") == 0);
+    static const int min_nodes = getenv("GGML_METAL_INK12_MIN_NODES") ? atoi(getenv("GGML_METAL_INK12_MIN_NODES")) : 6000;
     if (gf->n_nodes < min_nodes) {
         return false;
     }

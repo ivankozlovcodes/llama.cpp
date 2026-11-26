@@ -53,7 +53,7 @@ void ggml_graph_optimize(struct ggml_cgraph * gf);
 // INK-12 off switch: GGML_METAL_INK12=0 restores the h_safe reorder stop and the allocator's reuse inside graphs
 bool ggml_metal_ink12_off(void);
 
-// INK-12 applies to this graph: not off, and the graph passes GGML_METAL_INK12_SCOPE / GGML_METAL_INK12_MIN_NODES
+// INK-12 applies to this graph: not off, a 1-token graph (GGML_METAL_INK12_SCOPE=all: any) of >= 6000 nodes (GGML_METAL_INK12_MIN_NODES)
 bool ggml_metal_ink12_graph(const struct ggml_cgraph * gf);
 
 // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
