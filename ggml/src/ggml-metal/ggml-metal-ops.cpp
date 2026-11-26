@@ -218,6 +218,8 @@ void ggml_metal_op_begin_encoder(ggml_metal_op_t ctx, ggml_metal_cmd_buf_t cmd_b
 
 ggml_tensor * ggml_metal_op_node(ggml_metal_op_t ctx, int idx) {
     return ctx->node(idx);
+}
+
 // INK-11 test switch (timing only, the output is garbage): GGML_METAL_SKIP=<comma list> does not encode the dispatches
 // of those classes, so the change in GPU span is their real in-graph cost including the barriers they add.
 // classes: experts (MUL_MAT_ID, incl. the fused expert scale), q8 (MUL_MAT q8_0 weights), f32w (MUL_MAT f32 weights),
