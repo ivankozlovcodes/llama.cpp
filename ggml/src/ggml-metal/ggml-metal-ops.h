@@ -102,6 +102,7 @@ int ggml_metal_op_snake_fused       (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_l2_clip_fused     (ggml_metal_op_t ctx, int idx, int n_ops);
 int ggml_metal_op_conv_state_fused  (ggml_metal_op_t ctx, int idx, int n_ops);
 int ggml_metal_op_ctrl_tail_fused   (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_ctrl_gf_fused     (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_situ_fused        (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_conv_dyn_fused    (ggml_metal_op_t ctx, int idx, int n_ops);
 int ggml_metal_op_mix_fused         (ggml_metal_op_t ctx, int idx, int n_ops);

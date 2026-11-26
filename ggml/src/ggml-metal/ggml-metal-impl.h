@@ -797,6 +797,12 @@ typedef struct {
 } ggml_metal_kargs_ctrl_tail;
 
 typedef struct {
+    int32_t  ne00;   // rank (dot length)
+    int32_t  n;      // rows of forget = rows of gain = output length
+    uint64_t nb01;   // weight row stride
+} ggml_metal_kargs_ctrl_gf;
+
+typedef struct {
     int32_t  ne0;
     int32_t  ne1;
     int32_t  ne2;

@@ -3130,6 +3130,15 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
 
+    if (ctx->use_fusion() && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->ne[1] == 1) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CTRL_GF) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_ctrl_gf_fused(ctx, idx);
+        }
+    }
+
     if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
         return ggml_metal_op_fwht(ctx, idx);
     }
@@ -6005,6 +6014,36 @@ int ggml_metal_op_ctrl_tail_fused(ggml_metal_op_t ctx, int idx) {
     const int n = args.ne0*args.ne1, nth = 256;
     ggml_metal_encoder_dispatch_threadgroups(enc, (n + nth - 1)/nth, 1, 1, nth, 1, 1);
     return 6;
+}
+
+// INK-14: forget|gain mat-vec + controller tail in one dispatch (kernel_inkling2_ctrl_gf_f32), one threadgroup of one
+// simdgroup per output row i: rows i (forget) and n + i (gain) with the arithmetic of kernel_mul_mv_f32_f32_4 at nsg 1,
+// then the tail of kernel_inkling2_ctrl_tail_f32: bit-identical to the unfused mat-vec + CTRL_TAIL
+int ggml_metal_op_ctrl_gf_fused(ggml_metal_op_t ctx, int idx) {
+    const ggml_tensor * mm  = ctx->node(idx + 0);
+    const ggml_tensor * sub = ctx->node(idx + 3);
+    const ggml_tensor * mg  = ctx->node(idx + 5);
+    ggml_tensor       * out = ctx->node(idx + 6);
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * d = mm->src[1];
+    const ggml_tensor * c = sub->src[0];
+    const ggml_tensor * m = mg->src[1];
+
+    ggml_metal_op_fused_barrier_check(ctx, idx, 7);
+
+    ggml_metal_kargs_ctrl_gf args = { (int32_t) w->ne[0], (int32_t) out->ne[0], w->nb[1] };
+    auto pipeline = ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_inkling2_ctrl_gf_f32");
+    ggml_metal_encoder_t enc = ctx->enc;
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(d), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(m), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(out), 5);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, 2*32*sizeof(float), 0);
+    ggml_metal_encoder_dispatch_threadgroups(enc, args.n, 1, 1, 32, 1, 1);
+    return 7;
 }
 
 // n_ops: 17 (one CONT per lag) or 14 (one shared CONT, Unsloth's layout); the first MUL is node 4 in both
