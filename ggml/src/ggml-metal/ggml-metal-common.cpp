@@ -512,7 +512,9 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             h_add(mrs1, node0);
 
             // that many nodes forward to search for a concurrent node
-            constexpr int N_FORWARD = 64;
+            // INK-11 test switch GGML_METAL_REORDER_WIDE=1: 512 nodes forward and no stop at ops outside h_safe
+            static const bool wide = getenv("GGML_METAL_REORDER_WIDE") != nullptr;
+            const int N_FORWARD = wide ? 512 : 64;
 
             for (int i1 = i0 + 1; i1 < i0 + N_FORWARD && i1 < n; i1++) {
                 if (used[i1]) {
@@ -522,7 +524,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
                 const auto & node1 = nodes[i1];
 
                 // disallow reordering of certain ops
-                if (!h_safe(node1.op())) {
+                if (!wide && !h_safe(node1.op())) {
                     break;
                 }
 
