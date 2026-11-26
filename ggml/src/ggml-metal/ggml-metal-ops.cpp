@@ -60,7 +60,7 @@ static struct {
 } g_conc_check;
 
 static void ggml_metal_conc_check_report(void) {
-    fprintf(stderr, "ggml_metal_conc_check: %llu dispatches, %llu concurrent sets, %llu concurrent pairs checked, 0 conflicts\n",
+    fprintf(stderr, "ggml_metal_conc_check: %llu dispatches, %llu concurrent sets, %llu concurrent pairs checked, 0 conflicts, every bound buffer inside its declared ranges\n",
             (unsigned long long) g_conc_check.dispatches.load(), (unsigned long long) g_conc_check.sets.load(),
             (unsigned long long) g_conc_check.pairs.load());
 }
@@ -236,9 +236,49 @@ static ggml_metal_cc_range ggml_metal_cc_range_of(const ggml_tensor * t, bool w,
     return { (uint64_t) base->buffer, (uint64_t) t->data, (uint64_t) t->data + sz, w, disp, node };
 }
 
+// buffers bound by the dispatch being encoded (this thread), for the "bound inside declared" audit
+static thread_local std::vector<std::pair<void *, size_t>> g_cc_bound;
+static void ggml_metal_cc_bind(void * metal, size_t offs) {
+    g_cc_bound.emplace_back(metal, offs);
+}
+
 static void ggml_metal_op_conc_check(ggml_metal_op_t ctx, int idx, int n_fuse) {
     static std::once_flag once;
     std::call_once(once, [] { atexit(ggml_metal_conc_check_report); });
+
+    // 1) every buffer the dispatch bound lies inside a tensor the group declares (a src or dst of one of its nodes,
+    //    taken at its base tensor's full allocation, the extent the encoder and the reorder use)
+    {
+        std::vector<std::pair<ggml_metal_buffer_id, size_t>> decl;
+        const auto add = [&](const ggml_tensor * t) {
+            if (!t || !t->data) {
+                return;
+            }
+            const ggml_tensor * b = t->view_src ? t->view_src : t;
+            const size_t sz = b->buffer ? ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(b->buffer), b) : ggml_nbytes(b);
+            decl.emplace_back(ggml_metal_get_buffer_id(b), sz);
+            decl.emplace_back(ggml_metal_get_buffer_id(t), ggml_nbytes(t)); // the view itself, in case its MTLBuffer differs
+        };
+        for (int k = 0; k < n_fuse; ++k) {
+            const ggml_tensor * t = ctx->node(idx + k);
+            add(t);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                add(t->src[j]);
+            }
+        }
+        for (const auto & bnd : g_cc_bound) {
+            bool ok = false;
+            for (const auto & d : decl) {
+                ok = ok || (d.first.metal == bnd.first && bnd.second >= d.first.offs && bnd.second < d.first.offs + std::max<size_t>(d.second, 1));
+            }
+            if (!ok) {
+                GGML_LOG_ERROR("%s: UNDECLARED binding: %s %s (fused %d) binds offset %zu of a buffer that none of its srcs/dsts covers\n",
+                    __func__, ggml_op_desc(ctx->node(idx)), ctx->node(idx)->name, n_fuse, bnd.second);
+                GGML_ABORT("GGML_METAL_CONC_CHECK: a dispatch binds memory outside its declared ranges");
+            }
+        }
+        g_cc_bound.clear();
+    }
 
     const int disp = ctx->cc_disp++;
     std::vector<ggml_metal_cc_range> mine;
@@ -382,6 +422,11 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                         node->name);
             }
         }
+    }
+
+    if (ggml_metal_conc_check_on()) {
+        ggml_metal_encoder_bind_hook = ggml_metal_cc_bind;
+        g_cc_bound.clear();
     }
 
     switch (node->op) {

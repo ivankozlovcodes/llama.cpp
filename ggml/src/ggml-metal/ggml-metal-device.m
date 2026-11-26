@@ -877,7 +877,13 @@ void ggml_metal_encoder_set_bytes(ggml_metal_encoder_t encoder, void * data, siz
     [encoder->obj setBytes:data length:size atIndex:idx];
 }
 
+// INK-12 debug: GGML_METAL_CONC_CHECK records every bound buffer through this hook (NULL otherwise)
+void (*ggml_metal_encoder_bind_hook)(void * metal, size_t offs) = NULL;
+
 void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx) {
+    if (ggml_metal_encoder_bind_hook) {
+        ggml_metal_encoder_bind_hook(buffer.metal, buffer.offs);
+    }
     [encoder->obj setBuffer:buffer.metal offset:buffer.offs atIndex:idx];
 }
 
