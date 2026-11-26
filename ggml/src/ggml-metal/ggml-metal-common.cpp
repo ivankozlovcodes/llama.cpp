@@ -489,6 +489,11 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
         }
     };
 
+    // ops whose kernels write through a src binding (declared as a read), audited for INK-12: only the optimizer steps
+    const auto & h_writes_src = [](ggml_op op) {
+        return op == GGML_OP_OPT_STEP_ADAMW || op == GGML_OP_OPT_STEP_SGD;
+    };
+
     const int n = nodes.size();
 
     std::vector<int> res;
@@ -524,7 +529,8 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             // that many nodes forward to search for a concurrent node (GGML_METAL_REORDER_FWD=<n> overrides, for testing)
             static const int N_FORWARD = getenv("GGML_METAL_REORDER_FWD") ? atoi(getenv("GGML_METAL_REORDER_FWD")) : 64;
 
-            for (int i1 = i0 + 1; i1 < i0 + N_FORWARD && i1 < n; i1++) {
+            // nothing is pulled ahead of an op that writes through its srcs
+            for (int i1 = i0 + 1; i1 < i0 + N_FORWARD && i1 < n && !h_writes_src(node0.op()); i1++) {
                 if (used[i1]) {
                     continue;
                 }
@@ -536,6 +542,11 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
                 // conflict with. The old stop (GGML_METAL_REORDER_SAFE=1, or GGML_METAL_INK12=0) blocked 134 CONCAT and
                 // 48 PAD per Inkling token from ever moving, which kept ~450 barriers that the dependencies do not need.
                 if (ggml_metal_reorder_safe() && !h_safe(node1.op())) {
+                    break;
+                }
+
+                // the optimizer steps write through srcs (params, moments) that are declared as reads: never move past them
+                if (h_writes_src(node1.op())) {
                     break;
                 }
 
