@@ -718,7 +718,15 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // pre-encode (INK-10): commit the buffers encoded at the end of the previous call if this is the same graph
         const bool pre_allowed = ctx->pre_mode > 0 && !use_capture && !ctx->capture_started && ctx->debug_graph == 0 &&
                 !ggml_metal_fusion_info_stats(ctx->finfo) && (ctx->abort_callback == NULL || n_cb < 2);
+        const int64_t t_fp0 = ctx->pre_mode >= 3 ? ggml_time_us() : 0;
         const uint64_t fp = pre_allowed ? ggml_metal_graph_fp(gf) : 0;
+        if (ctx->pre_mode >= 3 && pre_allowed) {
+            static int64_t n_fp = 0, t_fp = 0;
+            t_fp += ggml_time_us() - t_fp0;
+            if (++n_fp % 100 == 0) {
+                GGML_LOG_INFO("%s: pre-encode fingerprint: %d nodes, mean %.1f us over %lld calls\n", __func__, gf->n_nodes, (double) t_fp/n_fp, (long long) n_fp);
+            }
+        }
 
         bool hit = false;
         if (ctx->pre_valid) {
