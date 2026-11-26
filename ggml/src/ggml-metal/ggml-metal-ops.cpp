@@ -3063,6 +3063,8 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
     ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
 
+    int n_fuse = 1;
+
     const uint32_t r2 = 1;
     const uint32_t r3 = 1;
 
@@ -3175,7 +3177,17 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
         }
     } else {
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
+        // INK-9: the NVFP4 per-expert scale (REPEAT + GET_ROWS + MUL) in the store: the kernel writes the MUL's dst
+        n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_EXP_SCALE);
+        const bool fuse_ws = n_fuse > 1;
+
+        ggml_metal_buffer_id bid_ws = bid_src0;
+        if (fuse_ws) {
+            bid_dst = ggml_metal_get_buffer_id(ctx->node(idx + n_fuse - 1));
+            bid_ws  = ggml_metal_get_buffer_id(ctx->node(idx + 1)->src[0]);
+        }
+
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op, fuse_ws);
 
         const int nr0 = pipeline.nr0;
         const int nr1 = pipeline.nr1;
@@ -3216,6 +3228,9 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, bid_src1, 2);
         ggml_metal_encoder_set_buffer(enc, bid_dst,  3);
         ggml_metal_encoder_set_buffer(enc, bid_src2, 4);
+        if (fuse_ws) {
+            ggml_metal_encoder_set_buffer(enc, bid_ws, 5);
+        }
 
         const int64_t _ne1 = 1;
         const int64_t ne123 = ne20*ne21;
@@ -3232,7 +3247,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    return 1;
+    return n_fuse;
 }
 
 int ggml_metal_op_add_id(ggml_metal_op_t ctx, int idx) {
