@@ -1045,10 +1045,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 static int ggml_metal_ink13_r1(void) {
     static const int r1 = [] {
         const char * env = getenv("GGML_METAL_INK13_R1");
-        const int v = env ? atoi(env) : 4;
+        const int v = env ? atoi(env) : 1;
         return v < 1 ? 1 : v > 64 ? 64 : v;
     }();
     return r1;
+}
+
+// INK-13: simdgroups per threadgroup of kernel_mul_mv_f32_f32_short_t (lanes over src1 rows, bit-identical to
+// kernel_mul_mv_f32_f32_short); GGML_METAL_INK13_T=<nsg> overrides, 0 = off
+static int ggml_metal_ink13_t(void) {
+    static const int t = [] {
+        const char * env = getenv("GGML_METAL_INK13_T");
+        const int v = env ? atoi(env) : 4;
+        return v < 0 ? 0 : v > 32 ? 32 : v;
+    }();
+    return t;
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
@@ -1082,7 +1093,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     nr0 = 32;
                     nr1 = 1;
                     suffix = "_short";
-                    if (tsrc0 == GGML_TYPE_F32 && tsrc1 == GGML_TYPE_F32 && ne11 > 1 && ggml_metal_ink13_r1() > 1) {
+                    if (tsrc0 == GGML_TYPE_F32 && tsrc1 == GGML_TYPE_F32 && ne11 > 1 && ggml_metal_ink13_t() > 0) {
+                        nsg = ggml_metal_ink13_t();
+                        nr0 = nsg;
+                        nr1 = 32;
+                        suffix = "_short_t";
+                    } else if (tsrc0 == GGML_TYPE_F32 && tsrc1 == GGML_TYPE_F32 && ne11 > 1 && ggml_metal_ink13_r1() > 1) {
                         nr1 = std::min<int>(ggml_metal_ink13_r1(), ne11);
                         suffix = "_short_r1";
                     }
