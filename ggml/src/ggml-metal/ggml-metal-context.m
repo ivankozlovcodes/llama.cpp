@@ -134,7 +134,7 @@ struct ggml_metal {
     struct ggml_metal_command_buffer * enc_bufs;
     bool enc_commit;
 
-    // pre-encode (INK-10, GGML_METAL_PREENCODE=1, 2 also logs every drop): after a graph is committed and it is the
+    // pre-encode (INK-10, on by default, GGML_METAL_PREENCODE=0 disables, 2 also logs every drop): after a graph is committed and it is the
     // same graph as the previous call, encode it once more into pre_bufs (not enqueued, so nothing on the queue
     // waits for them); the next graph_compute commits them if its fingerprint, n_cb and both generations match,
     // otherwise they are released uncommitted. encoding reads only graph metadata (shapes, strides, op params,
@@ -382,7 +382,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         {
             const char * val = getenv("GGML_METAL_PREENCODE");
-            res->pre_mode  = val ? atoi(val) : 0;
+            res->pre_mode  = val ? atoi(val) : 1; // default on: INK-10 12-preset smoke, no model slower
             const char * chk = getenv("GGML_METAL_PREENCODE_CHECK");
             res->pre_check = chk && atoi(chk) != 0;
         }
