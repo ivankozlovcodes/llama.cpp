@@ -3131,6 +3131,14 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
 
     if (ctx->use_fusion() && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->ne[1] == 1) {
+        if (getenv("GGML_METAL_INK14_DBG") && op->src[0]->ne[0] == 64 && op->src[0]->ne[1] == 4608) {
+            static int c = 0;
+            if (c++ < 4) {
+                GGML_LOG_INFO("ctrl_gf mm at %d: next %s %s %s %s\n", idx,
+                    idx + 1 < ctx->n_nodes() ? ggml_op_desc(ctx->node(idx + 1)) : "-", idx + 2 < ctx->n_nodes() ? ggml_op_desc(ctx->node(idx + 2)) : "-",
+                    idx + 3 < ctx->n_nodes() ? ggml_op_desc(ctx->node(idx + 3)) : "-", idx + 6 < ctx->n_nodes() ? ggml_op_desc(ctx->node(idx + 6)) : "-");
+            }
+        }
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CTRL_GF) {

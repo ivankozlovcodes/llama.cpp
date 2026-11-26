@@ -1439,6 +1439,7 @@ static bool ggml_metal_fusion_check_ctrl_gf(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     if (ggml_metal_ink_fuse_off("ctrl") || ggml_metal_ink_fuse_off("ctrlgf")) {
+        if (getenv("GGML_METAL_INK14_DBG")) { static int c = 0; if (c++ < 8) GGML_LOG_INFO("ctrl_gf reject 1 (mode %d)\n", (int) mode); }
         return false;
     }
     const ggml_tensor * mm  = nodes[0];
@@ -1449,10 +1450,12 @@ static bool ggml_metal_fusion_check_ctrl_gf(
     const ggml_tensor * mg  = nodes[5];
     const ggml_tensor * out = nodes[6];
     if (ggml_get_unary_op(tf) != GGML_UNARY_OP_TANH || ggml_get_unary_op(tg) != GGML_UNARY_OP_TANH) {
+        if (getenv("GGML_METAL_INK14_DBG")) { static int c = 0; if (c++ < 8) GGML_LOG_INFO("ctrl_gf reject 2 (mode %d)\n", (int) mode); }
         return false;
     }
     if (mf->src[0] != tf || sub->src[1] != mf || mf->src[1] != sub->src[0] || mg->src[0] != tg ||
         out->src[0] != sub || out->src[1] != mg) {
+        if (getenv("GGML_METAL_INK14_DBG")) { static int c = 0; if (c++ < 8) GGML_LOG_INFO("ctrl_gf reject 3 (mode %d)\n", (int) mode); }
         return false;
     }
     const ggml_tensor * w = mm->src[0];
@@ -1466,36 +1469,43 @@ static bool ggml_metal_fusion_check_ctrl_gf(
     if (w->type != GGML_TYPE_F32 || d->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
         !ggml_is_contiguous(d) || w->ne[2] != 1 || w->ne[3] != 1 || d->ne[1] != 1 || d->ne[2] != 1 || d->ne[3] != 1 ||
         w->ne[1] != 2*n || w->ne[0] < 32 || w->ne[0] % 4 != 0 || std::min<int64_t>(4, (w->ne[0] + 127)/128) != 1) {
+        if (getenv("GGML_METAL_INK14_DBG")) { static int c = 0; if (c++ < 8) GGML_LOG_INFO("ctrl_gf reject 4 (mode %d)\n", (int) mode); }
         return false;
     }
     // f, g: the first and second half of the mat-vec output
     if (f->op != GGML_OP_VIEW || g->op != GGML_OP_VIEW || f->view_src != mm || g->view_src != mm ||
         f->view_offs != 0 || g->view_offs != (size_t) n*sizeof(float) || ggml_nelements(f) != n || ggml_nelements(g) != n) {
+        if (getenv("GGML_METAL_INK14_DBG")) { static int c = 0; if (c++ < 8) GGML_LOG_INFO("ctrl_gf reject 5 (mode %d)\n", (int) mode); }
         return false;
     }
     const ggml_tensor * ts[] = { c, m, out };
     for (const ggml_tensor * t : ts) {
         if (t->type != GGML_TYPE_F32 || ggml_nelements(t) != n || !ggml_is_contiguous(t)) {
+            if (getenv("GGML_METAL_INK14_DBG")) { static int c = 0; if (c++ < 8) GGML_LOG_INFO("ctrl_gf reject 6 (mode %d)\n", (int) mode); }
             return false;
         }
     }
     // only out leaves the chain (the mat-vec output and its views have no other consumer)
     int outputs[1] = { node_idxs[idx + 6] };
     if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], outputs[0], outputs, 1)) {
+        if (getenv("GGML_METAL_INK14_DBG")) { static int c = 0; if (c++ < 8) GGML_LOG_INFO("ctrl_gf reject 7 (mode %d)\n", (int) mode); }
         return false;
     }
     if (mode == GGML_METAL_FUSION_FULL) {
         // every threadgroup reads all of d: out may not overlap it; c and m only in place
         if (ggml_metal_fusion_overlap(out, d) || ggml_metal_fusion_overlap(out, w)) {
+            if (getenv("GGML_METAL_INK14_DBG")) { static int c = 0; if (c++ < 8) GGML_LOG_INFO("ctrl_gf reject 8 (mode %d)\n", (int) mode); }
             return false;
         }
         for (const ggml_tensor * t : { c, m }) {
             if (ggml_metal_fusion_overlap(out, t) && (t->data != out->data || !ggml_are_same_layout(t, out))) {
+                if (getenv("GGML_METAL_INK14_DBG")) { static int c = 0; if (c++ < 8) GGML_LOG_INFO("ctrl_gf reject 9 (mode %d)\n", (int) mode); }
                 return false;
             }
         }
     }
     GGML_UNUSED(fusion);
+    if (getenv("GGML_METAL_INK14_DBG")) { static int c = 0; if (c++ < 4) GGML_LOG_INFO("ctrl_gf accept (mode %d)\n", (int) mode); }
     return true;
 }
 
