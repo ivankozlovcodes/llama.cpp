@@ -790,7 +790,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
         // pre-encode (INK-10): commit the buffers encoded at the end of the previous call if this is the same graph
-        const bool pre_allowed = ctx->pre_mode > 0 && !use_capture && !ctx->capture_started && ctx->debug_graph == 0 &&
+        const bool pre_allowed = ctx->pre_mode > 0 && !ctx->prof_ops_now && !use_capture && !ctx->capture_started && ctx->debug_graph == 0 &&
                 !ggml_metal_fusion_info_stats(ctx->finfo) && (ctx->abort_callback == NULL || n_cb < 2);
         const uint64_t fp = pre_allowed ? ggml_metal_graph_fp(gf) : 0;
 
