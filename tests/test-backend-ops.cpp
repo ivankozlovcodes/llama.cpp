@@ -10651,7 +10651,7 @@ struct test_flash_attn_ext_banded_sinks : public test_flash_attn_ext_banded {
 // banded attention with the K/V cell and query positions (ggml_flash_attn_ext_banded_set_pos): a wrapped SWA ring,
 // cell c holds position kpos[c] (the ring rotated by `rot`, `n_empty` cells empty = -1); the queries are the positions
 // after the last cached one; mask: visible iff the cell is not empty, 0 <= q - k and (window > 0: q - k < window)
-struct test_flash_attn_ext_banded_pos : public test_case {
+struct test_flash_attn_ext_banded_ring : public test_case {
     const int64_t d, n_head, n_head_kv, n_q, n_kv, rel_extent, window, rot, n_empty;
     const ggml_type kv_type;
     const int sinks; // 0: none, 1: per head, 2: per head and query
@@ -10664,7 +10664,7 @@ struct test_flash_attn_ext_banded_pos : public test_case {
         return kv_type == GGML_TYPE_F32 ? 2e-6 : 5e-4;
     }
 
-    test_flash_attn_ext_banded_pos(int64_t d, int64_t n_head, int64_t n_head_kv, int64_t n_q, int64_t n_kv, int64_t rel_extent,
+    test_flash_attn_ext_banded_ring(int64_t d, int64_t n_head, int64_t n_head_kv, int64_t n_q, int64_t n_kv, int64_t rel_extent,
             int64_t window, int64_t rot, int64_t n_empty, ggml_type kv_type, int sinks)
         : d(d), n_head(n_head), n_head_kv(n_head_kv), n_q(n_q), n_kv(n_kv), rel_extent(rel_extent), window(window), rot(rot),
           n_empty(n_empty), kv_type(kv_type), sinks(sinks) {}
@@ -15918,14 +15918,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // banded with positions (INK-15 a): Inkling SWA (window 1024 over a 1536-cell ring) and full-attention shapes,
     // vec (n_q < 20) and half8x8 kernels, a ring rotated mid-chunk, empty cells, n_kv not a multiple of the chunk
     for (ggml_type kv_type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
-        test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8,   1, 1536, 1025, 1024,  700,   0, kv_type, 2));
-        test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8,  17, 1536, 1025, 1024,  333,   5, kv_type, 2));
-        test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8,  64,  300,   64,   48,   97,  13, kv_type, 1));
-        test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8, 512, 1536, 1025, 1024, 1100,   0, kv_type, 2));
-        test_cases.emplace_back(new test_flash_attn_ext_banded_pos( 64,  8, 2,  33,  333,   32,    0,   10,  40, kv_type, 0));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_ring(128, 24, 8,   1, 1536, 1025, 1024,  700,   0, kv_type, 2));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_ring(128, 24, 8,  17, 1536, 1025, 1024,  333,   5, kv_type, 2));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_ring(128, 24, 8,  64,  300,   64,   48,   97,  13, kv_type, 1));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_ring(128, 24, 8, 512, 1536, 1025, 1024, 1100,   0, kv_type, 2));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_ring( 64,  8, 2,  33,  333,   32,    0,   10,  40, kv_type, 0));
     }
-    test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8, 2048, 3072, 1025, 1024, 1500, 0, GGML_TYPE_F16, 2));
-    test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8,  512, 4096, 1025,    0, 2000, 7, GGML_TYPE_F16, 2));
+    test_cases.emplace_back(new test_flash_attn_ext_banded_ring(128, 24, 8, 2048, 3072, 1025, 1024, 1500, 0, GGML_TYPE_F16, 2));
+    test_cases.emplace_back(new test_flash_attn_ext_banded_ring(128, 24, 8,  512, 4096, 1025,    0, 2000, 7, GGML_TYPE_F16, 2));
     // small ubatches over a padded n_kv (Inkling-2-Mini decode): empty cells past the sequence are masked
     for (ggml_type kv_type : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
         for (int64_t n_q : { 1, 2, 3, 4, 8, 16, 32 }) {
