@@ -1889,7 +1889,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     return false;
                 }
                 // K/V cell and query positions (src[7], src[8]): dist = q_pos - k_pos (half8x8 and vec kernels, INK-15 a)
-                if ((op->src[7] == nullptr) != (op->src[8] == nullptr)) {
+                if ((op->src[7] == NULL) != (op->src[8] == NULL)) {
                     return false;
                 }
                 if (op->src[7] && (op->src[7]->type != GGML_TYPE_I32 || op->src[8]->type != GGML_TYPE_I32 ||
