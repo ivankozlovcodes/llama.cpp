@@ -1369,7 +1369,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         ggml_prec_get_src(op, 1) == GGML_PREC_BF16 && tsrc1 == GGML_TYPE_F32 &&
         tsrc0 != GGML_TYPE_BF16 && tsrc0 != GGML_TYPE_MXFP4 && tsrc0 != GGML_TYPE_NVFP4;
 
-    const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
+    // INK-15 b reference (diagnosis only): GGML_METAL_INK15_EXPF32=1 runs the NVFP4 experts on the f32-src1 kernel (_prec_f32)
+    static const bool expf32 = [] { const char * e = getenv("GGML_METAL_INK15_EXPF32"); return e && atoi(e) != 0; }();
+    const bool prec_f32 = (ggml_prec_get_src(op, 1) == GGML_PREC_F32 || (expf32 && tsrc0 == GGML_TYPE_NVFP4)) && tsrc1 == GGML_TYPE_F32;
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 
