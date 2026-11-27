@@ -475,6 +475,8 @@ typedef struct {
     uint64_t nb_r3;
     uint64_t nb_s1;
     uint64_t nb_s2;
+    int32_t  kpos_s3; // banded with positions: iq3 stride of k_pos / q_pos (elements), 0 = shared
+    int32_t  qpos_s3;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -518,6 +520,8 @@ typedef struct {
     uint64_t nb_r3;
     uint64_t nb_s1;   // per-query sinks, 0 for one sink per head
     uint64_t nb_s2;
+    int32_t  kpos_s3; // banded with positions: iq3 stride of k_pos / q_pos (elements), 0 = shared
+    int32_t  qpos_s3;
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {

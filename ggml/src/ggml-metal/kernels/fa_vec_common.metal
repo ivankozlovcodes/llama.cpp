@@ -16,6 +16,8 @@ constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_A
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
 constant bool    FC_flash_attn_ext_vec_has_rel    [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 constant int32_t FC_flash_attn_ext_vec_rel_type   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 24)]];
+// banded over cells that are not the positions: dist = q_pos[iq] - k_pos[ik], k_pos < 0 = no bias
+constant bool    FC_flash_attn_ext_vec_has_pos    [[function_constant(FC_FLASH_ATTN_EXT_VEC + 8)]];
 
 // banded relative bias (FLASH_ATTN_EXT_BANDED): rel row of one (head, query), indexed by the distance
 static inline float flash_attn_ext_vec_rel_load(device const char * rel, int32_t i) {
@@ -63,6 +65,8 @@ kernel void kernel_flash_attn_ext_vec(
         device       char * dst,
         device const char * idx,
         device const char * rel,
+        device const char * kpos,
+        device const char * qpos,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -425,7 +429,18 @@ kernel void kernel_flash_attn_ext_vec(
                         mqk[qq][tx] *= args.scale;
 
                         if (iq < args.ne01) {
-                            const int32_t d = flash_attn_ext_vec_rel_dist(iq, ic0*C + NE*tx + ty, args.q_off);
+                            const int32_t ik = ic0*C + NE*tx + ty;
+
+                            int32_t d = -1;
+                            if (FC_flash_attn_ext_vec_has_pos) {
+                                // the distance from the positions (the keys past ne11 are dropped below)
+                                if (ik < args.ne11) {
+                                    const int32_t kp = ((device const int32_t *) kpos)[iq3*args.kpos_s3 + ik];
+                                    d = kp >= 0 ? ((device const int32_t *) qpos)[iq3*args.qpos_s3 + iq] - kp : -1;
+                                }
+                            } else {
+                                d = flash_attn_ext_vec_rel_dist(iq, ik, args.q_off);
+                            }
 
                             if (d >= 0 && d < args.ne_r0) {
                                 mqk[qq][tx] += flash_attn_ext_vec_rel_load(rel + iq2*args.nb_r1 + iq*args.nb_r2 + iq3*args.nb_r3, d);

@@ -10648,6 +10648,87 @@ struct test_flash_attn_ext_banded_sinks : public test_flash_attn_ext_banded {
     }
 };
 
+// banded attention with the K/V cell and query positions (ggml_flash_attn_ext_banded_set_pos): a wrapped SWA ring,
+// cell c holds position kpos[c] (the ring rotated by `rot`, `n_empty` cells empty = -1); the queries are the positions
+// after the last cached one; mask: visible iff the cell is not empty, 0 <= q - k and (window > 0: q - k < window)
+struct test_flash_attn_ext_banded_pos : public test_case {
+    const int64_t d, n_head, n_head_kv, n_q, n_kv, rel_extent, window, rot, n_empty;
+    const ggml_type kv_type;
+    const int sinks; // 0: none, 1: per head, 2: per head and query
+
+    std::string vars() override {
+        return VARS_TO_STR11(d, n_head, n_head_kv, n_q, n_kv, rel_extent, window, rot, n_empty, kv_type, sinks);
+    }
+
+    double max_nmse_err() override {
+        return kv_type == GGML_TYPE_F32 ? 2e-6 : 5e-4;
+    }
+
+    test_flash_attn_ext_banded_pos(int64_t d, int64_t n_head, int64_t n_head_kv, int64_t n_q, int64_t n_kv, int64_t rel_extent,
+            int64_t window, int64_t rot, int64_t n_empty, ggml_type kv_type, int sinks)
+        : d(d), n_head(n_head), n_head_kv(n_head_kv), n_q(n_q), n_kv(n_kv), rel_extent(rel_extent), window(window), rot(rot),
+          n_empty(n_empty), kv_type(kv_type), sinks(sinks) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n_q, n_head, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, kv_type, d, n_kv, n_head_kv, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, kv_type, d, n_kv, n_head_kv, 1);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q, 1, 1);
+        ggml_tensor * r = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, rel_extent, n_head, n_q, 1);
+        ggml_tensor * kp = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
+        ggml_tensor * qp = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_q);
+        ggml_set_name(q, "q"); ggml_set_name(k, "k"); ggml_set_name(v, "v"); ggml_set_name(m, "m");
+        ggml_set_name(r, "rel_logits"); ggml_set_name(kp, "k_pos"); ggml_set_name(qp, "q_pos");
+        ggml_tensor * out = ggml_flash_attn_ext_banded(ctx, q, k, v, m, r, 1.0f/float(d), rel_extent);
+        if (sinks) {
+            ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, sinks == 2 ? n_q : 1);
+            ggml_set_name(s, "sinks");
+            ggml_flash_attn_ext_add_sinks(out, s);
+        }
+        ggml_flash_attn_ext_banded_set_pos(out, kp, qp);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // the cells hold n_kv - n_empty consecutive positions ending at p_last, rotated by rot; the queries follow p_last - n_q
+        // (the ubatch is already in the cache, as llama writes K/V before the attention)
+        const int64_t n_full = n_kv - n_empty;
+        const int64_t p_last = 5000 + n_full;
+        std::vector<int32_t> kpos(n_kv, -1), qpos(n_q);
+        for (int64_t i = 0; i < n_full; ++i) {
+            kpos[(i + rot) % n_kv] = (int32_t) (p_last - n_full + 1 + i);
+        }
+        for (int64_t i = 0; i < n_q; ++i) {
+            qpos[i] = (int32_t) (p_last - n_q + 1 + i);
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "k_pos") == 0) {
+                ggml_backend_tensor_set(t, kpos.data(), 0, kpos.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "q_pos") == 0) {
+                ggml_backend_tensor_set(t, qpos.data(), 0, qpos.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> data(n_q*n_kv);
+                for (int64_t iq = 0; iq < n_q; ++iq) {
+                    for (int64_t ik = 0; ik < n_kv; ++ik) {
+                        const int64_t dist = qpos[iq] - kpos[ik];
+                        const bool visible = kpos[ik] >= 0 && dist >= 0 && (window <= 0 || dist < window);
+                        data[iq*n_kv + ik] = ggml_fp32_to_fp16(visible ? 0.0f : -INFINITY);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(data[0]));
+            } else if (strcmp(t->name, "rel_logits") == 0) {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            } else if (strcmp(t->name, "sinks") == 0) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            } else {
+                init_tensor_uniform(t, -0.25f, 0.25f);
+            }
+        }
+    }
+};
+
 // banded attention over K/V layouts the cache builds or the backends must refuse: a permuted [d, n_head_kv, n_kv]
 // cache view (the row stride spans all KV heads), or a V with its own head count or length
 struct test_flash_attn_ext_banded_layout : public test_flash_attn_ext_banded {
@@ -15834,6 +15915,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_banded(128, 8, 2, 64, 64, 8, 2, kv_type, GGML_TYPE_F32));
     }
     test_cases.emplace_back(new test_flash_attn_ext_banded_sinks(128, 8, 1, 512, 32768, 1024, 1, GGML_TYPE_F16, GGML_TYPE_F32, 2));
+    // banded with positions (INK-15 a): Inkling SWA (window 1024 over a 1536-cell ring) and full-attention shapes,
+    // vec (n_q < 20) and half8x8 kernels, a ring rotated mid-chunk, empty cells, n_kv not a multiple of the chunk
+    for (ggml_type kv_type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8,   1, 1536, 1025, 1024,  700,   0, kv_type, 2));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8,  17, 1536, 1025, 1024,  333,   5, kv_type, 2));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8,  64,  300,   64,   48,   97,  13, kv_type, 1));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8, 512, 1536, 1025, 1024, 1100,   0, kv_type, 2));
+        test_cases.emplace_back(new test_flash_attn_ext_banded_pos( 64,  8, 2,  33,  333,   32,    0,   10,  40, kv_type, 0));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8, 2048, 3072, 1025, 1024, 1500, 0, GGML_TYPE_F16, 2));
+    test_cases.emplace_back(new test_flash_attn_ext_banded_pos(128, 24, 8,  512, 4096, 1025,    0, 2000, 7, GGML_TYPE_F16, 2));
     // small ubatches over a padded n_kv (Inkling-2-Mini decode): empty cells past the sequence are masked
     for (ggml_type kv_type : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
         for (int64_t n_q : { 1, 2, 3, 4, 8, 16, 32 }) {

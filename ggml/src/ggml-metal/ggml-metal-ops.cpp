@@ -3521,7 +3521,8 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
     }
 
     if (op->op == GGML_OP_FLASH_ATTN_EXT_BANDED) {
-        return true;
+        // the K/V cell and query positions are read by the half8x8 and vec kernels only
+        return op->src[7] == nullptr;
     }
 
     // with kv_rows, the attention runs over the compacted row lists (padded to 256), not over the cache
@@ -3900,6 +3901,19 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const uint64_t nb_r2 = has_rel ? rel->nb[2] : 0;
     const uint64_t nb_r3 = has_rel && rel->ne[3] > 1 ? rel->nb[3] : 0;
 
+    // banded over cells that are not the positions: dist = q_pos[iq] - k_pos[ik] (src[7], src[8], I32, one row or one per ne03)
+    const ggml_tensor * kpos = has_rel ? op->src[7] : nullptr;
+    const ggml_tensor * qpos = has_rel ? op->src[8] : nullptr;
+    const bool has_pos = kpos != nullptr;
+
+    GGML_ASSERT((kpos == nullptr) == (qpos == nullptr));
+    GGML_ASSERT(!has_pos || (kpos->type == GGML_TYPE_I32 && qpos->type == GGML_TYPE_I32 && ggml_is_contiguous(kpos) && ggml_is_contiguous(qpos)));
+    GGML_ASSERT(!has_pos || (kpos->ne[0] == ne11 && qpos->ne[0] == ne01));
+    GGML_ASSERT(!has_pos || !has_rows);
+
+    const int32_t kpos_s3 = has_pos && kpos->ne[1] > 1 ? (int32_t) kpos->ne[0] : 0;
+    const int32_t qpos_s3 = has_pos && qpos->ne[1] > 1 ? (int32_t) qpos->ne[0] : 0;
+
     const uint64_t nb_s1 = has_sinks && op->src[4]->ne[1] > 1 ? op->src[4]->nb[1] : 0;
     const uint64_t nb_s2 = has_sinks && op->src[4]->ne[2] > 1 ? op->src[4]->nb[2] : 0;
 
@@ -3921,6 +3935,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_metal_buffer_id bid_src3 = has_mask  ? ggml_metal_get_buffer_id(op->src[3]) : bid_src0;
     ggml_metal_buffer_id bid_src4 = has_sinks ? ggml_metal_get_buffer_id(op->src[4]) : bid_src0;
     ggml_metal_buffer_id bid_rel  = has_rel   ? ggml_metal_get_buffer_id(rel)        : bid_src0;
+    ggml_metal_buffer_id bid_kpos = has_pos   ? ggml_metal_get_buffer_id(kpos)       : bid_src0;
+    ggml_metal_buffer_id bid_qpos = has_pos   ? ggml_metal_get_buffer_id(qpos)       : bid_src0;
 
     ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
 
@@ -4270,6 +4286,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb_r3         =*/ nb_r3,
             /*.nb_s1         =*/ nb_s1,
             /*.nb_s2         =*/ nb_s2,
+            /*.kpos_s3       =*/ kpos_s3,
+            /*.qpos_s3       =*/ qpos_s3,
         };
 
         // shared memory layout: queries (16-bit), scores (float), probabilities (16-bit), row scale (float), rescale flag (int)
@@ -4291,6 +4309,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_pad,  8);
         ggml_metal_encoder_set_buffer  (enc, bid_rel,  9);
+        ggml_metal_encoder_set_buffer  (enc, bid_kpos, 10);
+        ggml_metal_encoder_set_buffer  (enc, bid_qpos, 11);
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
@@ -4407,6 +4427,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb_r3         =*/ nb_r3,
             /*.nb_s1         =*/ nb_s1,
             /*.nb_s2         =*/ nb_s2,
+            /*.kpos_s3       =*/ kpos_s3,
+            /*.qpos_s3       =*/ qpos_s3,
         };
 
         auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nsg, use_kv_f16, ns10, ns20, has_rel, rel_type);
@@ -4422,6 +4444,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_blk,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_dst,  8);
         ggml_metal_encoder_set_buffer  (enc, bid_rel,  9);
+        ggml_metal_encoder_set_buffer  (enc, bid_kpos, 10);
+        ggml_metal_encoder_set_buffer  (enc, bid_qpos, 11);
 
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
@@ -4594,6 +4618,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb_r3         =*/ nb_r3,
             /*.nb_s1         =*/ nb_s1,
             /*.nb_s2         =*/ nb_s2,
+            /*.kpos_s3       =*/ kpos_s3,
+            /*.qpos_s3       =*/ qpos_s3,
         };
 
         auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, use_kv_f16, ns10, ns20, has_rel, rel_type);
@@ -4609,6 +4635,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
         ggml_metal_encoder_set_buffer  (enc, use_sparse ? bid_idx : (has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0), 8);
         ggml_metal_encoder_set_buffer  (enc, bid_rel,  9);
+        ggml_metal_encoder_set_buffer  (enc, bid_kpos, 10);
+        ggml_metal_encoder_set_buffer  (enc, bid_qpos, 11);
 
         const size_t smem = fa_vec_smem(nsg, nqptg);
 
