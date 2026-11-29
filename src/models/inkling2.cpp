@@ -347,7 +347,10 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
     if (!dev) {
         return false;
     }
-    if (decode_banded && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+    if (decode_banded && decode_banded_mask == 0 && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+        return false;
+    }
+    if (decode_banded && decode_banded_mask != 0 && !(decode_banded_mask & (swa ? 2 : 1))) {
         return false;
     }
     for (const auto & [key, ok] : banded_dev_ok) {
@@ -386,9 +389,12 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     const auto * base = attn->mctx->get_base();
     const ggml_type tk = base->type_k();
     const ggml_type tv = base->type_v();
-    decode_banded = n_tokens == 1 && cparams.n_seq_max == 1 && (tk == tv ?
+    // INK-16b: LLAMA_INKLING_DECODE_BANDED=<mask> takes the banded kernel at decode on any backend: 1 the full-attention
+    // layers, 2 the SWA layers (the distances from the cell positions where the cache wrapped)
+    decode_banded_mask = [] { const char * e = getenv("LLAMA_INKLING_DECODE_BANDED"); return e ? atoi(e) & 3 : 0; }();
+    decode_banded = n_tokens == 1 && cparams.n_seq_max == 1 && (decode_banded_mask != 0 || (tk == tv ?
         tk == GGML_TYPE_Q4_1 || tk == GGML_TYPE_Q5_0 || tk == GGML_TYPE_Q5_1 :
-        tk == GGML_TYPE_Q8_0 && (tv == GGML_TYPE_Q4_0 || tv == GGML_TYPE_F16));
+        tk == GGML_TYPE_Q8_0 && (tv == GGML_TYPE_Q4_0 || tv == GGML_TYPE_F16)));
     inp->banded     = cparams.flash_attn && (n_tokens > 1 || decode_banded);
     inp->banded_pad = n_tokens <= n_tokens_banded_min;
     // the cells of several sequences, or of a wrapped cache, are not the positions: the banded attention then
@@ -401,8 +407,8 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
         ggml_set_name(inp->self_k_pos[i], i ? "attn_inp_k_pos_swa" : "attn_inp_k_pos");
     };
     // that decode step keeps the small SWA view dense, in the reserve too
-    inp->banded_swa_dense = decode_banded;
-    for (int i = 0; i < (decode_banded ? 1 : 2) && inp->banded; ++i) {
+    inp->banded_swa_dense = decode_banded && !(decode_banded_mask & 2);
+    for (int i = 0; i < (inp->banded_swa_dense ? 1 : 2) && inp->banded; ++i) {
         // without the positions a ubatch of several sequences is dense at runtime, so the reserved worst case
         // (a ubatch of every sequence) is dense too, else the dense graph outgrows the reserved buffer
         bool use_pos = false;

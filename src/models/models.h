@@ -2644,6 +2644,7 @@ struct llama_model_inkling2 : public llama_model_base {
         std::vector<std::pair<std::pair<bool, ggml_backend_dev_t>, bool>> banded_dev_ok;
         // single-token ubatch over a cache type that the dense path converts to F16 whole
         bool decode_banded = false;
+        int  decode_banded_mask = 0; // INK-16b: LLAMA_INKLING_DECODE_BANDED
         // [base, swa] contiguous mask of the banded attention, shared by the layers of a graph
         ggml_tensor * mask_banded[2] = { nullptr, nullptr };
         // I32 [n_tokens] query positions of the banded attention, used when it takes the cell positions
