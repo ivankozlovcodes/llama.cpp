@@ -1480,8 +1480,11 @@ static const std::vector<ggml_op> ops_relbias_cast = {
 
 // Unsloth's dense decode path (unslothai/llama.cpp mix): the bias is cast to F16 by a CPY into the mask layout and the
 // mask is added in F16: SUB CONT GET_ROWS CPY ADD, dst = cast(table - sink) + mask
+// INK-14: the raw sequence with its views, so that ggml_metal_fusion_add_alloc_deps matches it and keeps the chain's inputs
+// alive until the ADD (without that the allocator may put the ADD over the table or the mask, and the overlap check then
+// refuses the fusion: with the PAD of the table gone, 40 of 48 layers at d512)
 static const std::vector<ggml_op> ops_relbias_pre = {
-    GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CPY, GGML_OP_ADD
+    GGML_OP_SUB, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CPY, GGML_OP_ADD
 };
 
 static bool ggml_metal_fusion_check_relbias_pre(
