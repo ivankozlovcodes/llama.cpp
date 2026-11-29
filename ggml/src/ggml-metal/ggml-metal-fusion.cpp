@@ -2063,6 +2063,23 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
     const ggml_metal_fusion * res = nullptr;
     int best = 1;
 
+    {
+        static const bool dbg = getenv("GGML_METAL_INK14_DBG3") != nullptr;
+        const ggml_tensor * t = gf->nodes[node_idxs[idx]];
+        if (dbg && mode == GGML_METAL_FUSION_FULL && t->op == GGML_OP_MUL_MAT && t->src[0]->ne[0] == 2304 && t->src[0]->ne[1] == 2 && t->src[1]->ne[1] == 4) {
+            std::string seq;
+            for (int j = std::max(0, idx - 4); j < n_idxs && j < idx + 4; ++j) {
+                const ggml_tensor * u = gf->nodes[node_idxs[j]];
+                char b[256];
+                snprintf(b, sizeof(b), "%s%s[%lld,%lld,%lld](s0 %s %s[%lld,%lld,%lld]) ", j == idx ? "*" : "", ggml_op_name(u->op),
+                    (long long) u->ne[0], (long long) u->ne[1], (long long) u->ne[2], u->src[0] ? ggml_op_name(u->src[0]->op) : "-",
+                    u->src[0] ? u->src[0]->name : "-", u->src[0] ? (long long) u->src[0]->ne[0] : 0LL, u->src[0] ? (long long) u->src[0]->ne[1] : 0LL, u->src[0] ? (long long) u->src[0]->ne[2] : 0LL);
+                seq += b;
+            }
+            fprintf(stderr, "ink14 mix seq: %s\n", seq.c_str());
+        }
+    }
+
     for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
         const int n_ops = (int) fusion.ops.size();
 
