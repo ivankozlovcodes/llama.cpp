@@ -6137,11 +6137,11 @@ int ggml_metal_op_situ_fused(ggml_metal_op_t ctx, int idx) {
 
 int ggml_metal_op_relbias_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
     // 6 / 7 ops: add then cast (realugbun); 5 ops: cast then add in F16 (Unsloth, ops_relbias_pre), dst = the ADD
-    // INK-14: a leading MUL_MAT (7 / 8 ops) is the table product folded into the kernel (decode)
+    // INK-14: a leading MUL_MAT (6 / 7 / 8 ops) is the table product folded into the kernel (decode)
     const ggml_tensor * mm = ctx->node(idx)->op == GGML_OP_MUL_MAT ? ctx->node(idx) : nullptr;
     const int  o    = mm ? 1 : 0;
     const bool cast = n_ops - o == 7;
-    const bool pre  = !mm && n_ops == 5;
+    const bool pre  = n_ops - o == 5;
     const ggml_tensor * sub = ctx->node(idx + o + 0);
     const ggml_tensor * gr  = ctx->node(idx + o + 2);
     const ggml_tensor * add = ctx->node(idx + o + (pre ? 4 : cast ? 5 : 4));
