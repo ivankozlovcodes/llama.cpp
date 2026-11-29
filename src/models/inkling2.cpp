@@ -618,6 +618,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
             }
         } else {
+            // INK-14: the sink projection first, so the table product sits right before its SUB in the graph and the Metal
+            // relbias fusion can fold it in at decode (graph order only: the same ops and results)
+            ggml_build_forward_expand(gf, sinks);
             // project before gathering: only the gathered bias is n_kv x n_tokens x n_head
             ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
