@@ -868,7 +868,17 @@ kernel void kernel_inkling2_relbias(
     const int s  = tgpig.z / args.n_h;
     const int t  = tt + s*args.n_tt;
     const int r  = ((device const int32_t *) (rel + (uint64_t) t*args.rel_nb1))[kv];
-    const float b  = ((device const float *) (tbl + (uint64_t) h*args.tbl_nb1 + (uint64_t) t*args.tbl_nb2))[r];
+    float b  = ((device const float *) (tbl + (uint64_t) h*args.tbl_nb1 + (uint64_t) t*args.tbl_nb2))[r];
+    if (args.fake16) {
+        // INK-14 item 2 timing harness (garbage output with GGML_METAL_SKIP=actrel): the in-kernel cost of folding the
+        // [16, extent] x [16, n_h] table product here, 16 weight floats (column r) and 16 R floats per element
+        device const float * T = (device const float *) (tbl + (uint64_t) h*args.tbl_nb1 + (uint64_t) t*args.tbl_nb2);
+        float acc = 0.0f;
+        for (int k = 0; k < 16; ++k) {
+            acc = fma(T[(r*16 + k) & 1023], T[k], acc);
+        }
+        b += acc*1e-30f;
+    }
     const float sk = *((device const float *) (snk + (uint64_t) h*args.snk_nb1 + (uint64_t) t*args.snk_nb2));
     device const char * mr = mask + (uint64_t) tt*args.m_nb1 + (uint64_t) (args.m_ne2 == 1 ? 0 : h)*args.m_nb2 + (uint64_t) s*args.m_nb3;
     const float m  = args.m_f16 ? (float) ((device const half *) mr)[kv] : ((device const float *) mr)[kv];

@@ -831,6 +831,7 @@ typedef struct {
     uint64_t d_nb3;
     int32_t  d_f16;
     int32_t  pre_f16; // round (b - sink) to f16 before adding the mask (the bias is cast first, then added in f16)
+    int32_t  fake16;  // INK-14 item 2 timing harness only (ink15a-prof): a dummy 16-term dot per element
 } ggml_metal_kargs_relbias;
 
 typedef struct {

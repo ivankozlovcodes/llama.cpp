@@ -6155,6 +6155,7 @@ int ggml_metal_op_relbias_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
         tbl->nb[1], tbl->nb[2], snk->nb[1], snk->nb[2], rel->nb[1],
         msk->nb[1], msk->nb[2], msk->nb[3], (int32_t) msk->ne[2], msk->type == GGML_TYPE_F16 ? 1 : 0,
         cpy->nb[1], cpy->nb[2], cpy->nb[3], cpy->type == GGML_TYPE_F16 ? 1 : 0, pre ? 1 : 0,
+        [] { static const int f = [] { const char * e = getenv("GGML_METAL_INK14_FAKE16"); return e ? atoi(e) : 0; }(); return f; }(),
     };
     auto pipeline = ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_inkling2_relbias");
     ggml_metal_encoder_t enc = ctx->enc;
