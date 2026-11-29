@@ -2075,6 +2075,11 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
                 seq += b;
             }
             fprintf(stderr, "ink14 sub seq mode %d: %s\n", (int) mode, seq.c_str());
+            std::string raw;
+            for (int j = node_idxs[idx]; j < gf->n_nodes && j <= node_idxs[std::min(idx + 4, n_idxs - 1)]; ++j) {
+                raw += ggml_op_name(gf->nodes[j]->op); raw += " ";
+            }
+            fprintf(stderr, "ink14 sub raw: %s\n", raw.c_str());
         }
     }
 
