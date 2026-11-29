@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
 
@@ -49,6 +50,22 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     const int64_t ne21 = op->src[2]->ne[1];
 
     return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+}
+
+int ggml_metal_ink16c_mode(void) {
+    static const int mode = [] {
+        const char * e = getenv("GGML_METAL_INK16C");
+        const int m = e ? atoi(e) : 2;
+        return m < 0 || m > 2 ? 2 : m;
+    }();
+    return mode;
+}
+
+bool ggml_metal_op_mul_mat_id_mv_h16(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_MUL_MAT_ID && ggml_metal_ink16c_mode() == 2 &&
+           op->src[0]->type == GGML_TYPE_NVFP4 && op->src[1]->type == GGML_TYPE_F32 &&
+           op->src[1]->nb[0] == sizeof(float) && op->src[1]->ne[0] % 4 == 0 && op->src[1]->ne[3] == 1 &&
+           !ggml_metal_op_mul_mat_id_use_mm(op, true);
 }
 
 // the most src1 rows of the few-row MMA kernels

@@ -3195,6 +3195,42 @@ static inline float4 e2m1_lo4p(uint32_t w) {
     return float4(ha.x, hb.x, ha.y, hb.y);
 }
 
+// INK-16 c: the same E2M1 values in 19 int ops per 32-bit word instead of 23. Per 16-bit lane the nibbles are L0 {3, 2-0},
+// H0 {7, 6-4}, L1 {11, 10-8}, H1 {15, 14-12}; each pair moves its sign to bit 15 and its magnitude to bits 11-9 of a half
+// (scaled by 2^-14 as e2m1_lo4p). og_lo4h(w) has the values of e2m1_lo4p(w), og_hi4h(w) those of e2m1_lo4p(w >> 4)
+static inline half4 og_lo4h(uint32_t w) {
+    const half2 A = as_type<half2>(((w << 12) & 0x80008000u) | ((w << 9) & 0x0E000E00u));
+    const half2 B = as_type<half2>(((w <<  4) & 0x80008000u) | ((w << 1) & 0x0E000E00u));
+    return half4(A.x, B.x, A.y, B.y);
+}
+static inline half4 og_hi4h(uint32_t w) {
+    const half2 C = as_type<half2>(((w <<  8) & 0x80008000u) | ((w << 5) & 0x0E000E00u));
+    const half2 D = as_type<half2>(( w        & 0x80008000u) | ((w >> 3) & 0x0E000E00u));
+    return half4(C.x, D.x, C.y, D.y);
+}
+// INK-16 c: half(x << 7) is ue4m3(x)*2^-8 for every x (normal and subnormal); 0x7F reads as 0 as in ue4m3_to_fp32
+static inline float ue4m3_h(uint8_t x) {
+    return x == 0x7F ? 0.0f : float(as_type<half>(ushort(ushort(x) << 7)));
+}
+
+template<int MODE> struct ink16c_yt    { typedef float4 t; };
+template<>         struct ink16c_yt<2> { typedef half4  t; };
+
+// INK-16 c: src1 f32 -> f16 for the half NVFP4 expert mat-vec: row (i11, i12) of src1 to a contiguous row of dst
+kernel void kernel_ink16c_cvt_f32_f16(
+        constant ggml_metal_kargs_ink16c_cvt & args,
+        device const char * src,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort ntg[[threads_per_threadgroup]]) {
+    device const float4 * x = (device const float4 *) (src + tgpig.x*args.nb11 + tgpig.y*args.nb12);
+    device       half4  * y = (device       half4  *) (dst + ((uint64_t) tgpig.y*args.ne11 + tgpig.x)*args.ne10*sizeof(half));
+    for (int i = tpitg; i < args.ne10/4; i += ntg) {
+        y[i] = half4(x[i]);
+    }
+}
+
 template<int NR0, typename args_t>
 void kernel_mul_mv_mxfp4_f32_impl(
         args_t args,
@@ -3302,7 +3338,9 @@ kernel void kernel_mul_mv_mxfp4_f32(
 // memory, that limits this kernel on Apple GPUs (INK-8a: reading the same bytes without decoding runs at ~380 GB/s)
 // WS (INK-9, GGML_METAL_FUSION_EXP_SCALE): the store multiplies by the expert's weight scale ws, the one f32 multiply
 // the unfused MUL does after the mat-vec, so both paths give the same bits
-template<int NR0, typename args_t, bool WS>
+// MODE (INK-16 c, GGML_METAL_INK16C): 0 = as above; 1 = og_lo4h/og_hi4h decode and ue4m3_h scale with f32 products;
+// 2 = the same decode with src1 in half (kernel_ink16c_cvt_f32_f16) and half products, f32 per sub-block
+template<int NR0, typename args_t, bool WS, int MODE = 0>
 void kernel_mul_mv_nvfp4_f32_impl_ws(
         args_t args,
         device const char * src0,
@@ -3328,7 +3366,8 @@ void kernel_mul_mv_nvfp4_f32_impl_ws(
     const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
 
     device const block_nvfp4 * x = (device const block_nvfp4 *) (src0 + offset0);
-    device const float       * y = (device const float       *) (src1 + offset1);
+    device const float       * y  = (device const float       *) (src1 + offset1);
+    device const half        * yh = (device const half        *) (src1 + offset1);
 
     const int nb   = args.ne00/QK_NVFP4;
     const int ns01 = args.nb01/args.nb00; // this can be larger than nb for permuted src0 tensors
@@ -3344,12 +3383,15 @@ void kernel_mul_mv_nvfp4_f32_impl_ws(
 
         // the 16 weights of sub-block s pair with y[64*ib + 32*(s/2) + 16*(s%2) + 0..15] as 0..3 | 8..11 (word 0, lo | hi)
         // and 4..7 | 12..15 (word 1, lo | hi), the same order as the two-sub-block loop of the reference kernel
-        device const float4 * y4 = (device const float4 *) (y + ib*QK_NVFP4 + (s >> 1)*32 + (s & 1)*16);
+        const int yo = ib*QK_NVFP4 + (s >> 1)*32 + (s & 1)*16;
 
-        const float4 a0 = y4[0];
-        const float4 a1 = y4[2];
-        const float4 a2 = y4[1];
-        const float4 a3 = y4[3];
+        typedef typename ink16c_yt<MODE>::t yt4;
+        device const yt4 * y4 = MODE == 2 ? (device const yt4 *) (yh + yo) : (device const yt4 *) (y + yo);
+
+        const yt4 a0 = y4[0];
+        const yt4 a1 = y4[2];
+        const yt4 a2 = y4[1];
+        const yt4 a3 = y4[3];
 
         FOR_UNROLL (short row = 0; row < NR0; row++) {
             device const block_nvfp4 & xb = x[row*ns01 + ib];
@@ -3359,10 +3401,22 @@ void kernel_mul_mv_nvfp4_f32_impl_ws(
             const uint32_t w0 = pw[0];
             const uint32_t w1 = pw[1];
 
-            float4 acc = (a0*e2m1_lo4p(w0) + a2*e2m1_lo4p(w1)) + (a1*e2m1_lo4p(w0 >> 4) + a3*e2m1_lo4p(w1 >> 4));
+            if (MODE == 0) {
+                float4 acc = (float4(a0)*e2m1_lo4p(w0) + float4(a2)*e2m1_lo4p(w1)) + (float4(a1)*e2m1_lo4p(w0 >> 4) + float4(a3)*e2m1_lo4p(w1 >> 4));
 
-            // 16384 undoes the 2^-14 of the decode
-            sumf[row] += ue4m3_to_fp32(xb.d[s])*16384.0f*((acc[0] + acc[1]) + (acc[2] + acc[3]));
+                // 16384 undoes the 2^-14 of the decode
+                sumf[row] += ue4m3_to_fp32(xb.d[s])*16384.0f*((acc[0] + acc[1]) + (acc[2] + acc[3]));
+            } else if (MODE == 1) {
+                float4 acc = (float4(a0)*float4(og_lo4h(w0)) + float4(a2)*float4(og_lo4h(w1))) +
+                             (float4(a1)*float4(og_hi4h(w0)) + float4(a3)*float4(og_hi4h(w1)));
+
+                // 2^22 = 2^14 (decode) * 2^8 (ue4m3_h)
+                sumf[row] += ue4m3_h(xb.d[s])*4194304.0f*((acc[0] + acc[1]) + (acc[2] + acc[3]));
+            } else {
+                half4 acc = (half4(a0)*og_lo4h(w0) + half4(a2)*og_lo4h(w1)) + (half4(a1)*og_hi4h(w0) + half4(a3)*og_hi4h(w1));
+
+                sumf[row] += ue4m3_h(xb.d[s])*4194304.0f*((float(acc[0]) + float(acc[1])) + (float(acc[2]) + float(acc[3])));
+            }
         }
     }
 
@@ -3387,6 +3441,19 @@ void kernel_mul_mv_nvfp4_f32_impl(
         ushort tiisg,
         ushort sgitg) {
     kernel_mul_mv_nvfp4_f32_impl_ws<NR0, args_t, false>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg, 1.0f);
+}
+
+template<int NR0, int MODE, typename args_t>
+void kernel_mul_mv_nvfp4_f32_impl_m(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    kernel_mul_mv_nvfp4_f32_impl_ws<NR0, args_t, false, MODE>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg, 1.0f);
 }
 
 [[host_name("kernel_mul_mv_nvfp4_f32")]]
@@ -3670,10 +3737,12 @@ template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t
 
 template [[host_name("kernel_mul_mv_id_mxfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4>>>;
 template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4>>>;
+template [[host_name("kernel_mul_mv_id_nvfp4_f32_x")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl_m<N_R0_NVFP4, 1>>>;
+template [[host_name("kernel_mul_mv_id_nvfp4_f32_h")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl_m<N_R0_NVFP4, 2>>>;
 
 // INK-9: kernel_mul_mv_id for NVFP4 with the per-expert weight scale ws[expert] (buffer 5) applied in the store
-[[host_name("kernel_mul_mv_id_nvfp4_f32_ws")]]
-kernel void kernel_mul_mv_id_nvfp4_f32_ws(
+template<int MODE>
+kernel void kernel_mul_mv_id_nvfp4_f32_ws_t(
         constant ggml_metal_kargs_mul_mv_id & args,
         device const char * src0s,
         device const char * src1,
@@ -3735,9 +3804,15 @@ kernel void kernel_mul_mv_id_nvfp4_f32_ws(
         /*.r3   =*/ 1,
     };
 
-    kernel_mul_mv_nvfp4_f32_impl_ws<N_R0_NVFP4, ggml_metal_kargs_mul_mv, true>(
+    kernel_mul_mv_nvfp4_f32_impl_ws<N_R0_NVFP4, ggml_metal_kargs_mul_mv, true, MODE>(
         args0, src0_cur, src1_cur, dst_cur, shmem, tgpig, tiisg, sgitg, ws[i02]);
 }
+
+typedef decltype(kernel_mul_mv_id_nvfp4_f32_ws_t<0>) kernel_mul_mv_id_nvfp4_ws_t;
+
+template [[host_name("kernel_mul_mv_id_nvfp4_f32_ws")]]   kernel kernel_mul_mv_id_nvfp4_ws_t kernel_mul_mv_id_nvfp4_f32_ws_t<0>;
+template [[host_name("kernel_mul_mv_id_nvfp4_f32_x_ws")]] kernel kernel_mul_mv_id_nvfp4_ws_t kernel_mul_mv_id_nvfp4_f32_ws_t<1>;
+template [[host_name("kernel_mul_mv_id_nvfp4_f32_h_ws")]] kernel kernel_mul_mv_id_nvfp4_ws_t kernel_mul_mv_id_nvfp4_f32_ws_t<2>;
 
 template [[host_name("kernel_mul_mv_id_q2_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
 template [[host_name("kernel_mul_mv_id_q3_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q3_K_f32_impl   <N_R0_Q3_K>>>;

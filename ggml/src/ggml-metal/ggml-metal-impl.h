@@ -658,6 +658,14 @@ typedef struct {
     int32_t  nr0;
 } ggml_metal_kargs_mul_mv_id;
 
+// INK-16 c: src1 f32 -> f16 rows for the half NVFP4 expert mat-vec
+typedef struct {
+    int32_t  ne10;
+    int32_t  ne11;
+    uint64_t nb11;
+    uint64_t nb12;
+} ggml_metal_kargs_ink16c_cvt;
+
 // NORM
 // RMS_NORM
 typedef struct {

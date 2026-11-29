@@ -61,6 +61,12 @@ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_t
 bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
 
+// INK-16 c: GGML_METAL_INK16C selects the NVFP4 expert mat-vec: 0 = build-16b's, 1 = the tighter E2M1 decode with f32
+// products, 2 (default) = the tighter decode with src1 converted to half and half products (f32 per 16-weight sub-block)
+int  ggml_metal_ink16c_mode(void);
+// true when this MUL_MAT_ID runs the half NVFP4 mat-vec (mode 2, mat-vec path): it then needs a half copy of src1
+bool ggml_metal_op_mul_mat_id_mv_h16(const struct ggml_tensor * op);
+
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
 

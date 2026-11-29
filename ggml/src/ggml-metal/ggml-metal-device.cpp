@@ -1402,7 +1402,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 }
 
 // ws: the NVFP4 per-expert scale is applied in the store (GGML_METAL_FUSION_EXP_SCALE)
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_metal_library_t lib, const ggml_tensor * op, bool ws) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ink16c_cvt(ggml_metal_library_t lib) {
+    const char * name = "kernel_ink16c_cvt_f32_f16";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+// mode (INK-16 c): the NVFP4 mat-vec variant, 1 = "_x", 2 = "_h" (src1 is then half, see ggml_metal_op_mul_mat_id)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_metal_library_t lib, const ggml_tensor * op, bool ws, int mode) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
 
@@ -1612,6 +1624,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     };
 
     GGML_ASSERT(!ws || tsrc0 == GGML_TYPE_NVFP4);
+    GGML_ASSERT(mode == 0 || tsrc0 == GGML_TYPE_NVFP4);
+    if (mode != 0) {
+        suffix = mode == 1 ? "_x" : "_h";
+    }
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix, ws ? "_ws" : "");
     snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
 

@@ -3176,6 +3176,17 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
     return ggml_type_size(GGML_TYPE_I32)*(ne20*ne21 + ne02);
 }
 
+// INK-16 c: the half copy of src1 for the half NVFP4 mat-vec, after the mm id maps
+size_t ggml_metal_op_mul_mat_id_extra_h16(const ggml_tensor * op) {
+    assert(op->op == GGML_OP_MUL_MAT_ID);
+
+    if (!ggml_metal_op_mul_mat_id_mv_h16(op)) {
+        return 0;
+    }
+
+    return GGML_PAD(ggml_nelements(op->src[1])*sizeof(uint16_t), 16);
+}
+
 int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3325,13 +3336,51 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_EXP_SCALE);
         const bool fuse_ws = n_fuse > 1;
 
+        // INK-16 c: the NVFP4 mat-vec variant; mode 2 first converts src1 to half into this op's extra memory
+        const int  ink16c = op->src[0]->type == GGML_TYPE_NVFP4 ? ggml_metal_ink16c_mode() : 0;
+        const bool h16    = ink16c == 2 && ggml_metal_op_mul_mat_id_mv_h16(op);
+        const int  mv_mode = ink16c == 2 ? (h16 ? 2 : 0) : ink16c;
+
+        uint64_t nb10_mv = nb10;
+        uint64_t nb11_mv = nb11;
+        uint64_t nb12_mv = nb12;
+
+        if (h16) {
+            ggml_metal_buffer_id bid_h = ggml_metal_get_buffer_id(op);
+            bid_h.offs += ggml_nbytes(op) + ggml_metal_op_mul_mat_id_extra_tpe(op) + ggml_metal_op_mul_mat_id_extra_ids(op);
+
+            ggml_metal_kargs_ink16c_cvt cargs = {
+                /*.ne10 =*/ ne10,
+                /*.ne11 =*/ ne11,
+                /*.nb11 =*/ nb11,
+                /*.nb12 =*/ nb12,
+            };
+
+            auto pc = ggml_metal_library_get_pipeline_ink16c_cvt(lib);
+
+            ggml_metal_encoder_set_pipeline(enc, pc);
+            ggml_metal_encoder_set_bytes   (enc, &cargs, sizeof(cargs), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_h,    2);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne11, ne12, 1, std::min(256, std::max(1, ne10/4)), 1, 1);
+
+            // the mat-vec reads what the conversion wrote
+            ggml_metal_op_concurrency_reset(ctx);
+
+            bid_src1 = bid_h;
+            nb10_mv  = sizeof(uint16_t);
+            nb11_mv  = sizeof(uint16_t)*ne10;
+            nb12_mv  = sizeof(uint16_t)*ne10*ne11;
+        }
+
         ggml_metal_buffer_id bid_ws = bid_src0;
         if (fuse_ws) {
             bid_dst = ggml_metal_get_buffer_id(ctx->node(idx + n_fuse - 1));
             bid_ws  = ggml_metal_get_buffer_id(ctx->node(idx + 1)->src[0]);
         }
 
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op, fuse_ws);
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op, fuse_ws, mv_mode);
 
         const int nr0 = pipeline.nr0;
         const int nr1 = pipeline.nr1;
@@ -3353,9 +3402,9 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             /*.ne11 =*/ ne11,
             /*.ne12 =*/ ne12,
             /*.ne13 =*/ ne13,
-            /*.nb10 =*/ nb10,
-            /*.nb11 =*/ nb11,
-            /*.nb12 =*/ nb12,
+            /*.nb10 =*/ nb10_mv,
+            /*.nb11 =*/ nb11_mv,
+            /*.nb12 =*/ nb12_mv,
             /*.ne0  =*/ ne0,
             /*.ne1  =*/ ne1,
             /*.nb1  =*/ nb1,
