@@ -2144,6 +2144,19 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
     const ggml_metal_fusion * res = nullptr;
     int best = 1;
 
+    {
+        static const bool dbg = getenv("GGML_METAL_INK14_DBG") != nullptr;
+        const ggml_tensor * t = gf->nodes[node_idxs[idx]];
+        if (dbg && t->op == GGML_OP_MUL_MAT && t->src[0]->ne[0] == 16 && t->ne[2] == 1) {
+            std::string seq;
+            for (int j = idx; j < n_idxs && j < idx + 9; ++j) {
+                const ggml_tensor * u = gf->nodes[node_idxs[j]];
+                seq += ggml_op_name(u->op); seq += "("; seq += u->name; seq += ") ";
+            }
+            GGML_LOG_INFO("ink14 seq mode %d: %s\n", (int) mode, seq.c_str());
+        }
+    }
+
     for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
         const int n_ops = (int) fusion.ops.size();
 
