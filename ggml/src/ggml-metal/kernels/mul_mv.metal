@@ -3221,12 +3221,12 @@ kernel void kernel_ink16c_cvt_f32_f16(
         constant ggml_metal_kargs_ink16c_cvt & args,
         device const char * src,
         device       char * dst,
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tpitg[[thread_position_in_threadgroup]],
-        ushort ntg[[threads_per_threadgroup]]) {
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
     device const float4 * x = (device const float4 *) (src + tgpig.x*args.nb11 + tgpig.y*args.nb12);
     device       half4  * y = (device       half4  *) (dst + ((uint64_t) tgpig.y*args.ne11 + tgpig.x)*args.ne10*sizeof(half));
-    for (int i = tpitg; i < args.ne10/4; i += ntg) {
+    for (int i = tpitg.x; i < args.ne10/4; i += ntg.x) {
         y[i] = half4(x[i]);
     }
 }
