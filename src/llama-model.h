@@ -706,6 +706,7 @@ struct llama_layer {
     // inkling2
     struct ggml_tensor * attn_rel         = nullptr;
     struct ggml_tensor * attn_rel_bias    = nullptr;
+    struct ggml_tensor * attn_rel_bias_pad = nullptr; // INK-14: attn_rel_bias with one zero row, built once after load
     struct ggml_tensor * attn_q_clip      = nullptr;
     struct ggml_tensor * attn_rel_clip    = nullptr;
     struct ggml_tensor * attn_sink_proj   = nullptr;
@@ -1188,6 +1189,9 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // helper (INK-14): attn_rel_bias padded with one zero row, built once after load instead of a PAD per graph
+    void load_tensors_rel_bias_pad();
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

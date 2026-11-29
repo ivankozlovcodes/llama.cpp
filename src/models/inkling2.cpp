@@ -601,7 +601,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_tensor * rel_bias = layer.attn_rel_bias;
             if (ggml_tensor * shift = inp->self_rel_shift[is_swa]) {
                 // padded span: the band shifted by the padding, zero (the padded row) past the extent
-                rel_bias = ggml_get_rows(ctx0, ggml_pad(ctx0, rel_bias, 0, 1, 0, 0), shift);
+                rel_bias = ggml_get_rows(ctx0, layer.attn_rel_bias_pad ? layer.attn_rel_bias_pad : ggml_pad(ctx0, rel_bias, 0, 1, 0, 0), shift);
             }
             ggml_tensor * rel_b = ggml_mul_mat(ctx0, rel_bias, Rcur);
             rel_b = ggml_reshape_4d(ctx0, rel_b, rel_b->ne[0], n_head, n_tokens, 1);
@@ -619,7 +619,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             }
         } else {
             // project before gathering: only the gathered bias is n_kv x n_tokens x n_head
-            ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            // INK-14: the padded table built once after load (llama_model_base::load_tensors_rel_bias_pad), else a PAD here
+            ggml_tensor * table = ggml_mul_mat(ctx0, layer.attn_rel_bias_pad ? layer.attn_rel_bias_pad : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
             // per-query sink t: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s)))
             table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));

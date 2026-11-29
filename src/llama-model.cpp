@@ -2431,10 +2431,67 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    load_tensors_rel_bias_pad();
 
     llama_model_shared_host_views(layers, pimpl->ctx_shared_views, hdmd.rot, prec_policy, w_scales);
 
     return true;
+}
+
+// INK-14: the graphs read attn_rel_bias with one zero row appended (the bias past the extent); a PAD of the weight in
+// every graph recomputes that constant (48 dispatches per token), so build it once, on the buffer type of the weight
+// (never a CPU extra type). The values are the PAD's, so the result is bit-identical. LLAMA_INKLING_RELPAD=0 keeps the PAD.
+void llama_model_base::load_tensors_rel_bias_pad() {
+    if (const char * e = getenv("LLAMA_INKLING_RELPAD"); e && atoi(e) == 0) {
+        return;
+    }
+    std::map<ggml_backend_buffer_type_t, std::vector<llama_layer *>> by_buft;
+    for (auto & layer : layers) {
+        const ggml_tensor * w = layer.attn_rel_bias;
+        if (!w || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1 || !w->buffer) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(w->buffer);
+        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
+        }
+        by_buft[buft].push_back(&layer);
+    }
+    for (auto & [buft, ls] : by_buft) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ls.size()*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        if (!ctx) {
+            throw std::runtime_error("failed to create the rel-bias pad context");
+        }
+        std::vector<ggml_tensor *> pads;
+        for (llama_layer * l : ls) {
+            const ggml_tensor * w = l->attn_rel_bias;
+            ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, w->ne[0], w->ne[1] + 1);
+            ggml_format_name(t, "%s.pad", w->name);
+            pads.push_back(t);
+        }
+        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+        if (!buffer) {
+            throw std::runtime_error(format("unable to allocate %s rel-bias pad buffer", ggml_backend_buft_name(buft)));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (size_t i = 0; i < ls.size(); ++i) {
+            const ggml_tensor * w = ls[i]->attn_rel_bias;
+            std::vector<float> data((size_t) w->ne[0]*(w->ne[1] + 1), 0.0f);
+            ggml_backend_tensor_get(w, data.data(), 0, ggml_nbytes(w));
+            ggml_backend_tensor_set(pads[i], data.data(), 0, data.size()*sizeof(float));
+            ls[i]->attn_rel_bias_pad = pads[i];
+        }
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+    }
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
