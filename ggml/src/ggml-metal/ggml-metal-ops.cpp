@@ -2967,6 +2967,17 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_fwht(ctx, idx);
     }
 
+    // INK-14: the decode rel-bias table product folded into the relbias kernel (the chain starts at this MUL_MAT,
+    // so only this dispatcher sees it): K <= 32, one token
+    if (ctx->use_fusion() && op->src[0]->ne[0] <= 32 && op->ne[2] == 1 && op->ne[3] == 1 && op->type == GGML_TYPE_F32) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_RELBIAS) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_relbias_fused(ctx, idx, n);
+        }
+    }
+
     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
