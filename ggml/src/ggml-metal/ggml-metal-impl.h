@@ -831,6 +831,9 @@ typedef struct {
     uint64_t d_nb3;
     int32_t  d_f16;
     int32_t  pre_f16; // round (b - sink) to f16 before adding the mask (the bias is cast first, then added in f16)
+    int32_t  fold_k;  // INK-14: > 0, the table entry computed here from w (row d) and r (row h), K = fold_k
+    uint64_t w_nb1;
+    uint64_t r_nb1;
 } ggml_metal_kargs_relbias;
 
 typedef struct {

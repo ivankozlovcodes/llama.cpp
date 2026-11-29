@@ -1552,8 +1552,9 @@ static bool ggml_metal_fusion_check_relbias_pre(
 }
 
 // dst[kv, tt, h, s] = cast((table[rel[kv, t], h, t] - sink[h, t]) + mask[kv, tt, ., s]), t = tt + s*(T/S)
-static bool ggml_metal_fusion_check_relbias(
-        const ggml_metal_fusion       * fusion,
+static bool ggml_metal_fusion_check_relbias_impl(
+              bool                      cast,
+              int                       n_ops,
         const ggml_tensor * const     * nodes,
         const ggml_cgraph             * gf,
         const int                     * node_idxs,
@@ -1562,8 +1563,6 @@ static bool ggml_metal_fusion_check_relbias(
     if (ggml_metal_ink_fuse_off("relbias")) {
         return false;
     }
-    const bool cast = fusion->ops.size() == 7;
-    const int  n_ops = (int) fusion->ops.size();
     const ggml_tensor * sub = nodes[0], * c0 = nodes[1], * gr = nodes[2], * c1 = nodes[3];
     const ggml_tensor * add = nodes[cast ? 5 : 4], * cpy = nodes[cast ? 6 : 5];
     const ggml_tensor * tbl = sub->src[0];
@@ -1615,6 +1614,66 @@ static bool ggml_metal_fusion_check_relbias(
             if (ggml_metal_fusion_overlap(cpy, t)) {
                 return false;
             }
+        }
+    }
+    return true;
+}
+
+static bool ggml_metal_fusion_check_relbias(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    return ggml_metal_fusion_check_relbias_impl(fusion->ops.size() == 7, (int) fusion->ops.size(), nodes, gf, node_idxs, idx, mode);
+}
+
+// INK-14 item 2: one token (decode) only: the rel-bias table product tbl = mul_mat(w, r), w [K, D] (the padded table,
+// K = 16), r [K, H], folded into the relbias kernel: each element computes its own entry tbl[h][d] as the mat-vec does
+// (kernel_mul_mv_f32_f32_short_t: 0, then += w[d][i]*r[h][i] in order of i), so the result is bit-identical and the
+// table product's dispatch and its dependent barrier go. GGML_METAL_NO_INK_FUSE=relbiasmm (or relbias) turns it off.
+static const std::vector<ggml_op> ops_relbias_mm = {
+    GGML_OP_MUL_MAT, GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_CPY
+};
+static const std::vector<ggml_op> ops_relbias_mm_cast = {
+    GGML_OP_MUL_MAT, GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_CPY, GGML_OP_ADD, GGML_OP_CPY
+};
+
+static bool ggml_metal_fusion_check_relbias_mm(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (ggml_metal_ink_fuse_off("relbiasmm")) {
+        return false;
+    }
+    const int n_ops = (int) fusion->ops.size();
+    const ggml_tensor * mm = nodes[0], * sub = nodes[1];
+    const ggml_tensor * w  = mm->src[0], * r = mm->src[1];
+    if (sub->src[0] != mm || mm->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t K = w->ne[0];
+    if (K < 1 || K > 32 || r->ne[0] != K || w->nb[0] != sizeof(float) || r->nb[0] != sizeof(float) ||
+        w->ne[2] != 1 || w->ne[3] != 1 || r->ne[2] != 1 || r->ne[3] != 1 ||
+        mm->ne[0] != w->ne[1] || mm->ne[1] != r->ne[1] || mm->ne[2] != 1 || mm->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_metal_fusion_check_relbias_impl(n_ops == 8, n_ops - 1, nodes + 1, gf, node_idxs, idx + 1, mode)) {
+        return false;
+    }
+    // the table product's output is read by the SUB only
+    int outputs[1] = { node_idxs[idx + n_ops - 1] };
+    if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], outputs[0], outputs, 1)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL) {
+        const ggml_tensor * cpy = nodes[n_ops - 1];
+        if (ggml_metal_fusion_overlap(cpy, w) || ggml_metal_fusion_overlap(cpy, r)) {
+            return false;
         }
     }
     return true;
@@ -1752,6 +1811,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_CONV_STATE, ops_conv_state_res, {}, true, ggml_metal_fusion_check_conv_state },
     { GGML_METAL_FUSION_CTRL_TAIL,  ops_ctrl_tail,      {}, true, ggml_metal_fusion_check_ctrl_tail },
     { GGML_METAL_FUSION_SITU,       ops_situ,           {}, true, ggml_metal_fusion_check_situ },
+    { GGML_METAL_FUSION_RELBIAS,    ops_relbias_mm,      {}, true, ggml_metal_fusion_check_relbias_mm },
+    { GGML_METAL_FUSION_RELBIAS,    ops_relbias_mm_cast, {}, true, ggml_metal_fusion_check_relbias_mm },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias,        {}, true, ggml_metal_fusion_check_relbias },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias_cast,   {}, true, ggml_metal_fusion_check_relbias },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias_pre,    {}, true, ggml_metal_fusion_check_relbias_pre },

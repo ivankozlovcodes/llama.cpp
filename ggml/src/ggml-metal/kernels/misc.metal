@@ -856,6 +856,8 @@ kernel void kernel_inkling2_relbias(
         device const char * rel,
         device const char * mask,
         device       char * dst,
+        device const char * w,
+        device const char * rq,
         uint3   tgpig [[threadgroup_position_in_grid]],
         ushort3 tpitg [[thread_position_in_threadgroup]],
         ushort3 ntg   [[threads_per_threadgroup]]) {
@@ -868,7 +870,19 @@ kernel void kernel_inkling2_relbias(
     const int s  = tgpig.z / args.n_h;
     const int t  = tt + s*args.n_tt;
     const int r  = ((device const int32_t *) (rel + (uint64_t) t*args.rel_nb1))[kv];
-    const float b  = ((device const float *) (tbl + (uint64_t) h*args.tbl_nb1 + (uint64_t) t*args.tbl_nb2))[r];
+    float b;
+    if (args.fold_k > 0) {
+        // INK-14: the table product's entry, summed as kernel_mul_mv_f32_f32_short_t does (one token: t == 0)
+        device const float * x = (device const float *) (w  + (uint64_t) r*args.w_nb1);
+        device const float * y = (device const float *) (rq + (uint64_t) h*args.r_nb1);
+        float res = 0.0f;
+        for (int i = 0; i < args.fold_k; ++i) {
+            res += x[i] * y[i];
+        }
+        b = res;
+    } else {
+        b = ((device const float *) (tbl + (uint64_t) h*args.tbl_nb1 + (uint64_t) t*args.tbl_nb2))[r];
+    }
     const float sk = *((device const float *) (snk + (uint64_t) h*args.snk_nb1 + (uint64_t) t*args.snk_nb2));
     device const char * mr = mask + (uint64_t) tt*args.m_nb1 + (uint64_t) (args.m_ne2 == 1 ? 0 : h)*args.m_nb2 + (uint64_t) s*args.m_nb3;
     const float m  = args.m_f16 ? (float) ((device const half *) mr)[kv] : ((device const float *) mr)[kv];

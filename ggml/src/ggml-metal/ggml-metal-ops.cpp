@@ -5970,12 +5970,15 @@ int ggml_metal_op_situ_fused(ggml_metal_op_t ctx, int idx) {
 
 int ggml_metal_op_relbias_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
     // 6 / 7 ops: add then cast (realugbun); 5 ops: cast then add in F16 (Unsloth, ops_relbias_pre), dst = the ADD
-    const bool cast = n_ops == 7;
-    const bool pre  = n_ops == 5;
-    const ggml_tensor * sub = ctx->node(idx + 0);
-    const ggml_tensor * gr  = ctx->node(idx + 2);
-    const ggml_tensor * add = ctx->node(idx + (pre ? 4 : cast ? 5 : 4));
-    ggml_tensor       * cpy = ctx->node(idx + (pre ? 4 : cast ? 6 : 5));
+    // INK-14: a leading MUL_MAT (7 / 8 ops) is the table product folded into the kernel (decode)
+    const ggml_tensor * mm = ctx->node(idx)->op == GGML_OP_MUL_MAT ? ctx->node(idx) : nullptr;
+    const int  o    = mm ? 1 : 0;
+    const bool cast = n_ops - o == 7;
+    const bool pre  = !mm && n_ops == 5;
+    const ggml_tensor * sub = ctx->node(idx + o + 0);
+    const ggml_tensor * gr  = ctx->node(idx + o + 2);
+    const ggml_tensor * add = ctx->node(idx + o + (pre ? 4 : cast ? 5 : 4));
+    ggml_tensor       * cpy = ctx->node(idx + o + (pre ? 4 : cast ? 6 : 5));
     const ggml_tensor * tbl = sub->src[0];
     const ggml_tensor * snk = sub->src[1];
     const ggml_tensor * rel = gr->src[1];
@@ -5988,6 +5991,7 @@ int ggml_metal_op_relbias_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
         tbl->nb[1], tbl->nb[2], snk->nb[1], snk->nb[2], rel->nb[1],
         msk->nb[1], msk->nb[2], msk->nb[3], (int32_t) msk->ne[2], msk->type == GGML_TYPE_F16 ? 1 : 0,
         cpy->nb[1], cpy->nb[2], cpy->nb[3], cpy->type == GGML_TYPE_F16 ? 1 : 0, pre ? 1 : 0,
+        mm ? (int32_t) mm->src[0]->ne[0] : 0, mm ? mm->src[0]->nb[1] : 0, mm ? mm->src[1]->nb[1] : 0,
     };
     auto pipeline = ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_inkling2_relbias");
     ggml_metal_encoder_t enc = ctx->enc;
@@ -5998,6 +6002,8 @@ int ggml_metal_op_relbias_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rel), 3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(msk), 4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cpy), 5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm ? mm->src[0] : tbl), 6);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm ? mm->src[1] : tbl), 7);
     // 3D grid (kv blocks, rows, heads x streams): a flat index over all four overflows int32 at long context
     const int nth = 256;
     ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_kv + nth - 1)/nth, args.n_tt, args.n_h*args.n_s, nth, 1, 1);
