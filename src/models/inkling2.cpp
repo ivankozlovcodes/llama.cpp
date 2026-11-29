@@ -390,8 +390,15 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     const ggml_type tk = base->type_k();
     const ggml_type tv = base->type_v();
     // INK-16b: LLAMA_INKLING_DECODE_BANDED=<mask> takes the banded kernel at decode on any backend: 1 the full-attention
-    // layers, 2 the SWA layers (the distances from the cell positions where the cache wrapped)
-    decode_banded_mask = [] { const char * e = getenv("LLAMA_INKLING_DECODE_BANDED"); return e ? atoi(e) & 3 : 0; }();
+    // layers, 2 the SWA layers (the distances from the cell positions where the cache wrapped). Unset: 1 on Metal (the
+    // full-attention layers read only their used cells and take the rel-bias table in the kernel: -1.1 ms per token at
+    // 32k on M1 Max), 0 elsewhere; =0 keeps decode dense
+    {
+        const char * e = getenv("LLAMA_INKLING_DECODE_BANDED");
+        ggml_backend_dev_t dev = model.dev_layer(n_layer - 1);
+        const bool mtl = dev && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") == 0;
+        decode_banded_mask = e ? atoi(e) & 3 : (mtl ? 1 : 0);
+    }
     decode_banded = n_tokens == 1 && cparams.n_seq_max == 1 && (decode_banded_mask != 0 || (tk == tv ?
         tk == GGML_TYPE_Q4_1 || tk == GGML_TYPE_Q5_0 || tk == GGML_TYPE_Q5_1 :
         tk == GGML_TYPE_Q8_0 && (tv == GGML_TYPE_Q4_0 || tv == GGML_TYPE_F16)));
