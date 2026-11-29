@@ -1183,17 +1183,19 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
     // logit and the normalization are element-wise (the same values in any order), so they run in chunks on GCD; the
     // sum and the scan stay sequential in index order. The same p, the same sum, the same draw: the same token.
     // LLAMA_SAMPLER_PAR=0 keeps the single-thread loops.
-    static const bool par_on = [] { const char * e = getenv("LLAMA_SAMPLER_PAR"); return !e || atoi(e) != 0; }();
-    if (par_on && cur_p->size >= 65536) {
+    // LLAMA_SAMPLER_PAR=n: n chunks (default 8); LLAMA_SAMPLER_PAR_QOS=0: the default QoS instead of user-interactive
+    static const int par_n = [] { const char * e = getenv("LLAMA_SAMPLER_PAR"); return e ? std::min(8, std::max(0, atoi(e))) : 8; }();
+    static const bool par_ui = [] { const char * e = getenv("LLAMA_SAMPLER_PAR_QOS"); return !e || atoi(e) != 0; }();
+    if (par_n > 1 && cur_p->size >= 65536) {
         llama_token_data * d = cur_p->data;
         const size_t n  = cur_p->size;
-        const size_t nc = 8;
+        const size_t nc = (size_t) par_n;
         const size_t cs = (n + nc - 1)/nc;
-        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_queue_t q = dispatch_get_global_queue(par_ui ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_DEFAULT, 0);
 
         float max_l = d[0].logit;
         if (!cur_p->sorted) {
-            float mx[nc];
+            float mx[8];
             float * mxp = mx;
             dispatch_apply(nc, q, ^(size_t c) {
                 const size_t i0 = c*cs, i1 = std::min(n, i0 + cs);
