@@ -789,6 +789,7 @@ typedef struct {
     uint64_t x_nb2;
     uint64_t p_nb1;
     uint64_t p_nb2;
+    int32_t  pre;    // INK-14: all L states read from p (already normalized), x not used
 } ggml_metal_kargs_mix;
 
 typedef struct {

@@ -763,7 +763,7 @@ kernel void kernel_inkling2_mix_f32(
     for (int l = 0; l < L - 1; ++l) {
         st[l] = ((device const float4 *) (p + l*args.p_nb1 + t*args.p_nb2))[i];
     }
-    st[L - 1] = xn;
+    st[L - 1] = args.pre ? ((device const float4 *) (p + (L - 1)*args.p_nb1 + t*args.p_nb2))[i] : xn;
 
     // partial dot products, reduced over the 18 simdgroups
     threadgroup float * red = shmem + 32;   // [18][64]

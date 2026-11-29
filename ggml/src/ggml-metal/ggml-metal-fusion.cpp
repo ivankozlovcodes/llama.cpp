@@ -1202,6 +1202,65 @@ static bool ggml_metal_fusion_check_conv_dyn(
     return true;
 }
 
+// INK-14: a mix over a stack built earlier in the graph (one token): scores = mul_mat(S, q), softmax, y = mul_mat(S_t, w),
+// with S [n, L] the normalized rows and S_t its transpose built alongside (concat of the reshaped rows); the fused kernel
+// reads S only. The dot products and the sum run in the kernel's order, not the mat-vecs': KLD-gated.
+// GGML_METAL_NO_INK_FUSE=mixpre turns it off.
+static const std::vector<ggml_op> ops_mix_pre = {
+    GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT
+};
+
+// t is the transpose of s as mix() builds it: concat(t0, t1, 0) of concat(s0, s1, 1), down to reshape(row, 1, n, T) of row
+static bool ggml_metal_fusion_mix_is_t(const ggml_tensor * t, const ggml_tensor * s, int depth = 0) {
+    if (depth > 20 || !t || !s) {
+        return false;
+    }
+    if (t->op == GGML_OP_CONCAT && s->op == GGML_OP_CONCAT) {
+        return ggml_get_op_params_i32(t, 0) == 0 && ggml_get_op_params_i32(s, 0) == 1 &&
+            ggml_metal_fusion_mix_is_t(t->src[0], s->src[0], depth + 1) && ggml_metal_fusion_mix_is_t(t->src[1], s->src[1], depth + 1);
+    }
+    return t->op == GGML_OP_RESHAPE && t->src[0] == s && s->ne[1] == 1 && t->ne[0] == 1 && t->ne[1] == s->ne[0] && t->ne[2] == s->ne[2];
+}
+
+static bool ggml_metal_fusion_check_mix_pre(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    if (ggml_metal_ink_fuse_off("mix") || ggml_metal_ink_fuse_off("mixpre")) {
+        return false;
+    }
+    const ggml_tensor * mm1 = nodes[0], * sm = nodes[1], * mm2 = nodes[2];
+    const ggml_tensor * st = mm1->src[0], * q = mm1->src[1];
+    if (sm->src[0] != mm1 || sm->src[1] != nullptr || sm->src[2] != nullptr || mm2->src[1] != sm) {
+        return false;
+    }
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) sm->op_params + 1, sizeof(float));
+    const int64_t n = st->ne[0], L = st->ne[1], nq = q->ne[1];
+    if (max_bias != 0.0f || n != 2304 || L < 1 || L > 16 || st->ne[2] != 1 || st->ne[3] != 1 || st->type != GGML_TYPE_F32 ||
+        st->nb[0] != sizeof(float) || st->nb[1] % 16 != 0 || st->nb[2] % 16 != 0 ||
+        q->type != GGML_TYPE_F32 || !ggml_is_contiguous(q) || q->ne[0] != n || nq < 1 || nq > 4 || q->ne[2] != 1 || q->ne[3] != 1 ||
+        mm2->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm2) || mm2->ne[0] != n || mm2->ne[1] != nq || mm2->ne[2] != 1 ||
+        L*nq > 64) {
+        return false;
+    }
+    if (!ggml_metal_fusion_mix_is_t(mm2->src[0], st)) {
+        return false;
+    }
+    int outputs[1] = { node_idxs[idx + 2] };
+    if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], outputs[0], outputs, 1)) {
+        return false;
+    }
+    if (mode == GGML_METAL_FUSION_FULL && (ggml_metal_fusion_overlap(mm2, st) || ggml_metal_fusion_overlap(mm2, q))) {
+        return false;
+    }
+    return true;
+}
+
 static const std::vector<ggml_op> ops_mix_cat = {
     GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_CONT, GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_MUL_MAT
 };
@@ -1758,6 +1817,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_CONV_DYN,   ops_conv_dyn,       {}, true, ggml_metal_fusion_check_conv_dyn },
     { GGML_METAL_FUSION_CONV_DYN,   ops_conv_dyn_xt,    {}, true, ggml_metal_fusion_check_conv_dyn },
     { GGML_METAL_FUSION_MIX,        ops_mix_cat,        {}, true, ggml_metal_fusion_check_mix },
+    { GGML_METAL_FUSION_MIX,        ops_mix_pre,        {}, true, ggml_metal_fusion_check_mix_pre },
     { GGML_METAL_FUSION_MIX,        ops_mix_one,        {}, true, ggml_metal_fusion_check_mix },
     { GGML_METAL_FUSION_MIX,        ops_mix_xt_cat,     {}, true, ggml_metal_fusion_check_mix_xt },
     { GGML_METAL_FUSION_MIX,        ops_mix_xt_one,     {}, true, ggml_metal_fusion_check_mix_xt },

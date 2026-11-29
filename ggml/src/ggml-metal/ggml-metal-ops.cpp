@@ -2967,6 +2967,16 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_fwht(ctx, idx);
     }
 
+    // INK-14: a depth mix over a stack built earlier (ops_mix_pre) starts at this MUL_MAT, so only this dispatcher sees it
+    if (ctx->use_fusion() && op->src[0]->ne[0] == 2304 && op->ne[2] == 1 && op->ne[3] == 1 && op->type == GGML_TYPE_F32) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MIX) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_mix_fused(ctx, idx, n);
+        }
+    }
+
     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
@@ -5908,6 +5918,33 @@ int ggml_metal_op_conv_dyn_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
 int ggml_metal_op_mix_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
     // layouts: 7 / 6 ops with CONT + REPEAT (realugbun); the transposed concat without a CONT (Unsloth, see
     // ops_mix_xt_*): 6 / 4 ops for one token, 7 / 5 ops with the REPEAT of the queries for 2+ tokens
+    // INK-14: 3 ops starting at the MUL_MAT (ops_mix_pre): the stack is built (and normalized) earlier, all L rows from it
+    if (ctx->node(idx)->op == GGML_OP_MUL_MAT) {
+        const ggml_tensor * mm1 = ctx->node(idx);
+        const ggml_tensor * sm  = ctx->node(idx + 1);
+        ggml_tensor       * out = ctx->node(idx + 2);
+        const ggml_tensor * st  = mm1->src[0];
+        const ggml_tensor * q   = mm1->src[1];
+
+        ggml_metal_op_fused_barrier_check(ctx, idx, n_ops);
+
+        float scale;
+        memcpy(&scale, sm->op_params, sizeof(float));
+        ggml_metal_kargs_mix args = {
+            (int32_t) st->ne[1], (int32_t) q->ne[1], 0.0f, scale, st->nb[2], st->nb[1], st->nb[2], 1,
+        };
+        auto pipeline = ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_inkling2_mix_f32");
+        ggml_metal_encoder_t enc = ctx->enc;
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(st),  1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(st),  2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(q),   3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(out), 4);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, (32 + 18*64 + 64)*sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (int) st->ne[2], 1, 1, 576, 1, 1);
+        return n_ops;
+    }
     const bool xt  = ctx->node(idx + 1)->op != GGML_OP_CONT && ctx->node(idx + 2)->op != GGML_OP_CONT;
     const bool cat = ctx->node(idx + 1)->op == GGML_OP_CONCAT;
     const ggml_tensor * rms = ctx->node(idx);
@@ -5925,7 +5962,7 @@ int ggml_metal_op_mix_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
     memcpy(&eps,   rms->op_params, sizeof(float));
     memcpy(&scale, sm->op_params,  sizeof(float));
     ggml_metal_kargs_mix args = {
-        (int32_t) st->ne[1], (int32_t) q->ne[1], eps, scale, x->nb[2], p->nb[1], p->nb[2],
+        (int32_t) st->ne[1], (int32_t) q->ne[1], eps, scale, x->nb[2], p->nb[1], p->nb[2], 0,
     };
     auto pipeline = ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_inkling2_mix_f32");
     ggml_metal_encoder_t enc = ctx->enc;
