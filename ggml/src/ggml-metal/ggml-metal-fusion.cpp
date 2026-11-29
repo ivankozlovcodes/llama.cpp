@@ -1492,7 +1492,7 @@ static bool ggml_metal_fusion_check_relbias_pre(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     if (ggml_metal_ink_fuse_off("relbias")) {
-        return false;
+        { if (getenv("GGML_METAL_INK14_DBG4")) fprintf(stderr, "ink14 relbias_pre fail 1 mode %d\n", (int) mode); return false; }
     }
     GGML_UNUSED(fusion);
     const ggml_tensor * sub = nodes[0], * c0 = nodes[1], * gr = nodes[2], * cpy = nodes[3], * add = nodes[4];
@@ -1500,20 +1500,20 @@ static bool ggml_metal_fusion_check_relbias_pre(
     const ggml_tensor * snk = sub->src[1];
     const ggml_tensor * p0  = c0->src[0];
     if (!p0 || p0->op != GGML_OP_PERMUTE || p0->src[0] != sub || gr->src[0] != c0) {
-        return false;
+        { if (getenv("GGML_METAL_INK14_DBG4")) fprintf(stderr, "ink14 relbias_pre fail 2 mode %d\n", (int) mode); return false; }
     }
     // cpy(permute(reshape(gr), 2, 0, 1, 3) -> F16 tensor), then add(cpy, mask)
     const ggml_tensor * p1 = cpy->src[0];
     if (!p1 || p1->op != GGML_OP_PERMUTE || !p1->src[0] || p1->src[0]->op != GGML_OP_RESHAPE || p1->src[0]->src[0] != gr) {
-        return false;
+        { if (getenv("GGML_METAL_INK14_DBG4")) fprintf(stderr, "ink14 relbias_pre fail 3 mode %d\n", (int) mode); return false; }
     }
     const int32_t * a0 = (const int32_t *) p0->op_params;
     const int32_t * a1 = (const int32_t *) p1->op_params;
     if (a0[0] != 1 || a0[1] != 0 || a0[2] != 2 || a0[3] != 3 || a1[0] != 2 || a1[1] != 0 || a1[2] != 1 || a1[3] != 3) {
-        return false;
+        { if (getenv("GGML_METAL_INK14_DBG4")) fprintf(stderr, "ink14 relbias_pre fail 4 mode %d\n", (int) mode); return false; }
     }
     if (ggml_metal_fusion_unview(add->src[0]) != cpy && add->src[0] != cpy) {
-        return false;
+        { if (getenv("GGML_METAL_INK14_DBG4")) fprintf(stderr, "ink14 relbias_pre fail 5 mode %d\n", (int) mode); return false; }
     }
     const ggml_tensor * rel  = gr->src[1];
     const ggml_tensor * mask = add->src[1];
@@ -1525,7 +1525,7 @@ static bool ggml_metal_fusion_check_relbias_pre(
         add->ne[2] != H || add->ne[0] != rel->ne[0] || add->ne[1]*add->ne[3] != T || !ggml_are_same_shape(cpy, add) ||
         mask->ne[0] != add->ne[0] || mask->ne[1] != add->ne[1] || mask->ne[3] != add->ne[3] || (mask->ne[2] != 1 && mask->ne[2] != H) ||
         !ggml_is_contiguous(add)) {
-        return false;
+        { if (getenv("GGML_METAL_INK14_DBG4")) fprintf(stderr, "ink14 relbias_pre fail 6 mode %d\n", (int) mode); return false; }
     }
     // the CPY writes into a tensor made outside the chain (a view of it), so it is listed as an output to pass the
     // view check; the fused kernel does not write it, so the ADD must be its only consumer
@@ -1535,16 +1535,16 @@ static bool ggml_metal_fusion_check_relbias_pre(
         self_uses += cpy->src[k] == cpy;
     }
     if (ggml_node_get_use_count(gf, node_idxs[idx + 3]) - self_uses != 1) {
-        return false;
+        { if (getenv("GGML_METAL_INK14_DBG4")) fprintf(stderr, "ink14 relbias_pre fail 7 mode %d\n", (int) mode); return false; }
     }
     int outputs[2] = { node_idxs[idx + 3], node_idxs[idx + 4] };
     if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], outputs[1], outputs, 2)) {
-        return false;
+        { if (getenv("GGML_METAL_INK14_DBG4")) fprintf(stderr, "ink14 relbias_pre fail 8 mode %d\n", (int) mode); return false; }
     }
     if (mode == GGML_METAL_FUSION_FULL) {
         for (const ggml_tensor * t : { tbl, snk, rel, mask }) {
             if (ggml_metal_fusion_overlap(add, t)) {
-                return false;
+                { if (getenv("GGML_METAL_INK14_DBG4")) fprintf(stderr, "ink14 relbias_pre fail 9 mode %d\n", (int) mode); return false; }
             }
         }
     }
@@ -2062,6 +2062,21 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
         int * n_out) {
     const ggml_metal_fusion * res = nullptr;
     int best = 1;
+
+    {
+        static const bool dbg = getenv("GGML_METAL_INK14_DBG4") != nullptr;
+        const ggml_tensor * t = gf->nodes[node_idxs[idx]];
+        if (dbg && t->op == GGML_OP_SUB && t->src[0] && t->src[0]->op == GGML_OP_MUL_MAT && t->src[0]->src[0]->ne[0] == 16 && t->ne[2] == 1) {
+            std::string seq;
+            for (int j = idx; j < n_idxs && j < idx + 6; ++j) {
+                const ggml_tensor * u = gf->nodes[node_idxs[j]];
+                char b[200];
+                snprintf(b, sizeof(b), "%s(%s)[%lld,%lld,%lld,%lld] ", ggml_op_name(u->op), u->name, (long long) u->ne[0], (long long) u->ne[1], (long long) u->ne[2], (long long) u->ne[3]);
+                seq += b;
+            }
+            fprintf(stderr, "ink14 sub seq mode %d: %s\n", (int) mode, seq.c_str());
+        }
+    }
 
     for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
         const int n_ops = (int) fusion.ops.size();
