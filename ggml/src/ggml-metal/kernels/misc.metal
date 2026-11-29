@@ -873,11 +873,13 @@ kernel void kernel_inkling2_relbias(
     float b;
     if (args.fold_k > 0) {
         // INK-14: the table product's entry, summed as kernel_mul_mv_f32_f32_short_t does (one token: t == 0)
-        device const float * x = (device const float *) (w  + (uint64_t) r*args.w_nb1);
-        device const float * y = (device const float *) (rq + (uint64_t) h*args.r_nb1);
         float res = 0.0f;
-        for (int i = 0; i < args.fold_k; ++i) {
-            res += x[i] * y[i];
+        if (r < args.w_rows) {
+            device const float * x = (device const float *) (w  + (uint64_t) r*args.w_nb1);
+            device const float * y = (device const float *) (rq + (uint64_t) h*args.r_nb1);
+            for (int i = 0; i < args.fold_k; ++i) {
+                res += x[i] * y[i];
+            }
         }
         b = res;
     } else {

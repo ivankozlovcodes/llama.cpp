@@ -834,6 +834,7 @@ typedef struct {
     int32_t  fold_k;  // INK-14: > 0, the table entry computed here from w (row d) and r (row h), K = fold_k
     uint64_t w_nb1;
     uint64_t r_nb1;
+    int32_t  w_rows;  // INK-14: rows of w; row w_rows and past read as zero (the PAD folded in), else INT32_MAX
 } ggml_metal_kargs_relbias;
 
 typedef struct {

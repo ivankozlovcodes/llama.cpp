@@ -5981,9 +5981,12 @@ int ggml_metal_op_situ_fused(ggml_metal_op_t ctx, int idx) {
 
 int ggml_metal_op_relbias_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
     // 6 / 7 ops: add then cast (realugbun); 5 ops: cast then add in F16 (Unsloth, ops_relbias_pre), dst = the ADD
-    // INK-14: a leading MUL_MAT (6 / 7 / 8 ops) is the table product folded into the kernel (decode)
-    const ggml_tensor * mm = ctx->node(idx)->op == GGML_OP_MUL_MAT ? ctx->node(idx) : nullptr;
-    const int  o    = mm ? 1 : 0;
+    // INK-14: a leading MUL_MAT (6 / 7 / 8 ops) is the table product folded into the kernel (decode); a PAD before it
+    // (7 / 8 / 9 ops) is the zero row of the table weight, read from the unpadded weight
+    const ggml_tensor * pad = ctx->node(idx)->op == GGML_OP_PAD ? ctx->node(idx) : nullptr;
+    const ggml_tensor * mm  = ctx->node(idx + (pad ? 1 : 0))->op == GGML_OP_MUL_MAT ? ctx->node(idx + (pad ? 1 : 0)) : nullptr;
+    const ggml_tensor * mw  = pad ? pad->src[0] : mm ? mm->src[0] : nullptr;
+    const int  o    = (pad ? 1 : 0) + (mm ? 1 : 0);
     const bool cast = n_ops - o == 7;
     const bool pre  = n_ops - o == 5;
     const ggml_tensor * sub = ctx->node(idx + o + 0);
@@ -6002,7 +6005,7 @@ int ggml_metal_op_relbias_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
         tbl->nb[1], tbl->nb[2], snk->nb[1], snk->nb[2], rel->nb[1],
         msk->nb[1], msk->nb[2], msk->nb[3], (int32_t) msk->ne[2], msk->type == GGML_TYPE_F16 ? 1 : 0,
         cpy->nb[1], cpy->nb[2], cpy->nb[3], cpy->type == GGML_TYPE_F16 ? 1 : 0, pre ? 1 : 0,
-        mm ? (int32_t) mm->src[0]->ne[0] : 0, mm ? mm->src[0]->nb[1] : 0, mm ? mm->src[1]->nb[1] : 0,
+        mm ? (int32_t) mw->ne[0] : 0, mm ? mw->nb[1] : 0, mm ? mm->src[1]->nb[1] : 0, pad ? (int32_t) mw->ne[1] : INT32_MAX,
     };
     auto pipeline = ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_inkling2_relbias");
     ggml_metal_encoder_t enc = ctx->enc;
@@ -6013,7 +6016,7 @@ int ggml_metal_op_relbias_fused(ggml_metal_op_t ctx, int idx, int n_ops) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rel), 3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(msk), 4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cpy), 5);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm ? mm->src[0] : tbl), 6);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm ? mw : tbl), 6);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm ? mm->src[1] : tbl), 7);
     // 3D grid (kv blocks, rows, heads x streams): a flat index over all four overflows int32 at long context
     const int nth = 256;
@@ -6256,6 +6259,16 @@ int ggml_metal_op_roll(ggml_metal_op_t ctx, int idx) {
 
 int ggml_metal_op_pad(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    // INK-14: the PAD of the decode rel-bias table weight, folded with the table product into the relbias kernel
+    if (ctx->use_fusion() && op->type == GGML_TYPE_F32 && op->ne[0] <= 32 && op->ne[2] == 1 && op->ne[3] == 1) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_RELBIAS) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_relbias_fused(ctx, idx, n);
+        }
+    }
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
