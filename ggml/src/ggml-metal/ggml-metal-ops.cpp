@@ -235,7 +235,7 @@ enum {
     GGML_METAL_SKIP_RELBIAS = 1u << 12, GGML_METAL_SKIP_NORM = 1u << 13, GGML_METAL_SKIP_MOE = 1u << 14,
     GGML_METAL_SKIP_FFUSED  = 1u << 15, GGML_METAL_SKIP_SMALL = 1u << 16, GGML_METAL_SKIP_NOBARRIER = 1u << 17,
     GGML_METAL_SKIP_NOBARINT = 1u << 18,
-    GGML_METAL_SKIP_ACTREL   = 1u << 19, GGML_METAL_SKIP_ACTMIX = 1u << 20,
+    GGML_METAL_SKIP_ACTREL   = 1u << 19, GGML_METAL_SKIP_ACTMIX = 1u << 20, GGML_METAL_SKIP_PADW = 1u << 21,
 };
 
 static unsigned ggml_metal_skip_mask(void) {
@@ -252,7 +252,7 @@ static unsigned ggml_metal_skip_mask(void) {
             { "relbias", GGML_METAL_SKIP_RELBIAS }, { "norm", GGML_METAL_SKIP_NORM }, { "moe", GGML_METAL_SKIP_MOE },
             { "ffused", GGML_METAL_SKIP_FFUSED }, { "small", GGML_METAL_SKIP_SMALL }, { "nobarrier", GGML_METAL_SKIP_NOBARRIER },
             { "nobarint", GGML_METAL_SKIP_NOBARINT },
-            { "actrel", GGML_METAL_SKIP_ACTREL }, { "actmix", GGML_METAL_SKIP_ACTMIX },
+            { "actrel", GGML_METAL_SKIP_ACTREL }, { "actmix", GGML_METAL_SKIP_ACTMIX }, { "padw", GGML_METAL_SKIP_PADW },
         };
         unsigned m = 0;
         for (const auto & n : names) {
@@ -277,6 +277,10 @@ static bool ggml_metal_skip_is_weight(const ggml_tensor * t) {
 static unsigned ggml_metal_skip_class(const ggml_tensor * node, const ggml_metal_fusion * fusion) {
     if (node->op == GGML_OP_MUL_MAT_ID) {
         return GGML_METAL_SKIP_EXPERTS;
+    }
+    // INK-14: padw = PAD of a weight (the per-token PAD of the rel-bias table weight): the ceiling of building it once
+    if (!fusion && node->op == GGML_OP_PAD && ggml_metal_skip_is_weight(node->src[0])) {
+        return GGML_METAL_SKIP_PADW;
     }
     if (fusion) {
         switch (ggml_metal_fusion_get_id(fusion)) {
