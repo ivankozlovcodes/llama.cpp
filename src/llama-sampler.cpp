@@ -6,6 +6,10 @@
 
 #include "ggml-cpp.h"
 
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
+
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -1173,6 +1177,66 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
         cur_p->data[0].p = 1.0f;
         return;
     }
+
+#if defined(__APPLE__)
+    // INK-16a: a full vocabulary (Inkling 2: 201024, top-k 0) spends ~0.75 ms per token here. The max, the expf of each
+    // logit and the normalization are element-wise (the same values in any order), so they run in chunks on GCD; the
+    // sum and the scan stay sequential in index order. The same p, the same sum, the same draw: the same token.
+    // LLAMA_SAMPLER_PAR=0 keeps the single-thread loops.
+    static const bool par_on = [] { const char * e = getenv("LLAMA_SAMPLER_PAR"); return !e || atoi(e) != 0; }();
+    if (par_on && cur_p->size >= 65536) {
+        llama_token_data * d = cur_p->data;
+        const size_t n  = cur_p->size;
+        const size_t nc = 8;
+        const size_t cs = (n + nc - 1)/nc;
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+
+        float max_l = d[0].logit;
+        if (!cur_p->sorted) {
+            float mx[nc];
+            float * mxp = mx;
+            dispatch_apply(nc, q, ^(size_t c) {
+                const size_t i0 = c*cs, i1 = std::min(n, i0 + cs);
+                float m = i0 < i1 ? d[i0].logit : -INFINITY;
+                for (size_t i = i0 + 1; i < i1; ++i) {
+                    m = std::max(m, d[i].logit);
+                }
+                mxp[c] = m;
+            });
+            for (size_t c = 0; c < nc; ++c) {
+                max_l = std::max(max_l, mx[c]);
+            }
+        }
+        dispatch_apply(nc, q, ^(size_t c) {
+            const size_t i0 = c*cs, i1 = std::min(n, i0 + cs);
+            for (size_t i = i0; i < i1; ++i) {
+                d[i].p = expf(d[i].logit - max_l);
+            }
+        });
+        double sum_cum = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            sum_cum += d[i].p;
+        }
+        const double rnd = dist(ctx->rng);
+        double sum_run = 0.0f;
+        const double sum_tgt = sum_cum*rnd;
+        cur_p->selected = n - 1;
+        for (size_t i = 0; i < n; ++i) {
+            sum_run += d[i].p;
+            if (sum_run >= sum_tgt) {
+                cur_p->selected = i;
+                break;
+            }
+        }
+        dispatch_apply(nc, q, ^(size_t c) {
+            const size_t i0 = c*cs, i1 = std::min(n, i0 + cs);
+            for (size_t i = i0; i < i1; ++i) {
+                d[i].p /= sum_cum;
+            }
+        });
+        return;
+    }
+#endif
 
     // max logit for numerical stability
     float max_l = cur_p->data[0].logit;
