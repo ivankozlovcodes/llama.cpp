@@ -1633,6 +1633,12 @@ static bool ggml_metal_fusion_check_relbias(
 // K = 16), r [K, H], folded into the relbias kernel: each element computes its own entry tbl[h][d] as the mat-vec does
 // (kernel_mul_mv_f32_f32_short_t: 0, then += w[d][i]*r[h][i] in order of i), so the result is bit-identical and the
 // table product's dispatch and its dependent barrier go. GGML_METAL_NO_INK_FUSE=relbiasmm (or relbias) turns it off.
+static bool ggml_metal_fusion_check_relbias_pre(const ggml_metal_fusion *, const ggml_tensor * const *, const ggml_cgraph *,
+        const int *, int, ggml_metal_fusion_mode);
+
+static const std::vector<ggml_op> ops_relbias_mm_pre = {
+    GGML_OP_MUL_MAT, GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CPY, GGML_OP_ADD
+};
 static const std::vector<ggml_op> ops_relbias_mm = {
     GGML_OP_MUL_MAT, GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_CPY
 };
@@ -1662,12 +1668,15 @@ static bool ggml_metal_fusion_check_relbias_mm(
         mm->ne[0] != w->ne[1] || mm->ne[1] != r->ne[1] || mm->ne[2] != 1 || mm->ne[3] != 1) {
         return false;
     }
-    if (!ggml_metal_fusion_check_relbias_impl(n_ops == 8, n_ops - 1, nodes + 1, gf, node_idxs, idx + 1, mode)) {
+    // 6 ops: the Unsloth chain (ops_relbias_pre, dst = the ADD, the CPY a listed output); 7 / 8: ops_relbias(_cast)
+    const bool pre = n_ops == 6;
+    if (pre ? !ggml_metal_fusion_check_relbias_pre(fusion, nodes + 1, gf, node_idxs, idx + 1, mode)
+            : !ggml_metal_fusion_check_relbias_impl(n_ops == 8, n_ops - 1, nodes + 1, gf, node_idxs, idx + 1, mode)) {
         return false;
     }
     // the table product's output is read by the SUB only
-    int outputs[1] = { node_idxs[idx + n_ops - 1] };
-    if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], outputs[0], outputs, 1)) {
+    int outputs[2] = { node_idxs[idx + n_ops - (pre ? 2 : 1)], node_idxs[idx + n_ops - 1] };
+    if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], node_idxs[idx + n_ops - 1], pre ? outputs : outputs + 1, pre ? 2 : 1)) {
         return false;
     }
     if (mode == GGML_METAL_FUSION_FULL) {
@@ -1813,6 +1822,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SITU,       ops_situ,           {}, true, ggml_metal_fusion_check_situ },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias_mm,      {}, true, ggml_metal_fusion_check_relbias_mm },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias_mm_cast, {}, true, ggml_metal_fusion_check_relbias_mm },
+    { GGML_METAL_FUSION_RELBIAS,    ops_relbias_mm_pre,  {}, true, ggml_metal_fusion_check_relbias_mm },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias,        {}, true, ggml_metal_fusion_check_relbias },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias_cast,   {}, true, ggml_metal_fusion_check_relbias },
     { GGML_METAL_FUSION_RELBIAS,    ops_relbias_pre,    {}, true, ggml_metal_fusion_check_relbias_pre },
