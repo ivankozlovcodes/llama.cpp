@@ -1186,6 +1186,8 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
     // LLAMA_SAMPLER_PAR=n: n chunks (default 8); LLAMA_SAMPLER_PAR_QOS=0: the default QoS instead of user-interactive
     static const int par_n = [] { const char * e = getenv("LLAMA_SAMPLER_PAR"); return e ? std::min(8, std::max(0, atoi(e))) : 8; }();
     static const bool par_ui = [] { const char * e = getenv("LLAMA_SAMPLER_PAR_QOS"); return !e || atoi(e) != 0; }();
+    // LLAMA_SAMPLER_SKIPNORM=1 (measurement only): leave p unnormalized (the token is the same; readers of p are not)
+    static const bool par_skipnorm = [] { const char * e = getenv("LLAMA_SAMPLER_SKIPNORM"); return e && atoi(e) != 0; }();
     if (par_n > 1 && cur_p->size >= 65536) {
         llama_token_data * d = cur_p->data;
         const size_t n  = cur_p->size;
@@ -1230,12 +1232,14 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
                 break;
             }
         }
-        dispatch_apply(nc, q, ^(size_t c) {
-            const size_t i0 = c*cs, i1 = std::min(n, i0 + cs);
-            for (size_t i = i0; i < i1; ++i) {
-                d[i].p /= sum_cum;
-            }
-        });
+        if (!par_skipnorm) {
+            dispatch_apply(nc, q, ^(size_t c) {
+                const size_t i0 = c*cs, i1 = std::min(n, i0 + cs);
+                for (size_t i = i0; i < i1; ++i) {
+                    d[i].p /= sum_cum;
+                }
+            });
+        }
         return;
     }
 #endif
