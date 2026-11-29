@@ -1658,6 +1658,13 @@ static bool ggml_metal_fusion_check_relbias_mm(
     }
     const int n_ops = (int) fusion->ops.size();
     const ggml_tensor * mm = nodes[0], * sub = nodes[1];
+    static const bool dbg = getenv("GGML_METAL_INK14_DBG") != nullptr;
+    if (dbg) {
+        GGML_LOG_INFO("ink14 relbias_mm try n_ops %d mode %d: mm %s [%lld,%lld,%lld] w %s %s [%lld,%lld] r %s [%lld,%lld,%lld] sub.src0==mm %d\n", n_ops, (int) mode,
+            mm->name, (long long) mm->ne[0], (long long) mm->ne[1], (long long) mm->ne[2], ggml_op_name(mm->src[0]->op), ggml_type_name(mm->src[0]->type),
+            (long long) mm->src[0]->ne[0], (long long) mm->src[0]->ne[1], ggml_type_name(mm->src[1]->type),
+            (long long) mm->src[1]->ne[0], (long long) mm->src[1]->ne[1], (long long) mm->src[1]->ne[2], sub->src[0] == mm);
+    }
     const ggml_tensor * w  = mm->src[0], * r = mm->src[1];
     if (sub->src[0] != mm || mm->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32) {
         return false;
@@ -1672,13 +1679,16 @@ static bool ggml_metal_fusion_check_relbias_mm(
     const bool pre = n_ops == 6;
     if (pre ? !ggml_metal_fusion_check_relbias_pre(fusion, nodes + 1, gf, node_idxs, idx + 1, mode)
             : !ggml_metal_fusion_check_relbias_impl(n_ops == 8, n_ops - 1, nodes + 1, gf, node_idxs, idx + 1, mode)) {
+        if (dbg) GGML_LOG_INFO("ink14 relbias_mm: inner check failed (pre %d)\n", pre);
         return false;
     }
     // the table product's output is read by the SUB only
     int outputs[2] = { node_idxs[idx + n_ops - (pre ? 2 : 1)], node_idxs[idx + n_ops - 1] };
     if (!ggml_metal_fusion_can_fuse_raw(gf, node_idxs[idx], node_idxs[idx + n_ops - 1], pre ? outputs : outputs + 1, pre ? 2 : 1)) {
+        if (dbg) GGML_LOG_INFO("ink14 relbias_mm: raw check failed\n");
         return false;
     }
+    if (dbg) GGML_LOG_INFO("ink14 relbias_mm: OK\n");
     if (mode == GGML_METAL_FUSION_FULL) {
         const ggml_tensor * cpy = nodes[n_ops - 1];
         if (ggml_metal_fusion_overlap(cpy, w) || ggml_metal_fusion_overlap(cpy, r)) {
